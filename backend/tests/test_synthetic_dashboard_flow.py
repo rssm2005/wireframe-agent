@@ -86,7 +86,8 @@ def analyze(monkeypatch):
             llm_client.assert_no_business_records(system_prompt, user_prompt)
             prompts.append(system_prompt + user_prompt)
             kind = "kpis" if "KPI COUNT:" in user_prompt else "filters" if "allowed_control_types" in user_prompt else "charts"
-            return json.dumps({**answers.get("profile", {}), kind: answers.get(kind, [])})
+            source = "more_charts" if kind == "charts" and "Already selected (" in user_prompt and "more_charts" in answers else kind
+            return json.dumps({**answers.get("profile", {}), kind: answers.get(source, [])})
 
         llm_client.reset_provider_health()
         for key in ("GEMINI_API_KEY_2", "GROQ_API_KEY", "OPENROUTER_API_KEY", "PRIMARY_PROVIDER", "PRIMARY_MODEL"):
@@ -199,14 +200,25 @@ THREE_CHARTS = [
 ]
 
 
+FOURTH_CHART = ("Net Sales by Sales Channel", "NetAmount", "DistributionChannel")
+
+
 def test_llm_chooses_the_number_of_charts_and_their_order(analyze):
-    body, _ = analyze({**ONE_OF_EACH, "charts": THREE_CHARTS, "profile": {
+    body, _ = analyze({**ONE_OF_EACH, "charts": [*THREE_CHARTS, _chart(*FOURTH_CHART)], "profile": {
         "dashboard_title": "Sales and Cost Performance", "dashboard_subtitle": "Where sales grow and what they cost"}})
     charts = body["recommended_charts"]
-    assert [c["title"] for c in charts] == ["Monthly Net Sales", "Net Sales by Product Line", "Cost by Customer"]
-    assert [c["story_layer"] for c in charts] == ["primary", "supporting", "supporting"]
-    assert analyze.kinds.count("charts") == 1, "three charts are enough, so the LLM is not asked for more"
+    assert [c["title"] for c in charts] == ["Monthly Net Sales", "Net Sales by Product Line", "Cost by Customer", FOURTH_CHART[0]]
+    assert analyze.kinds.count("charts") == 1, "four charts are enough, so the LLM is not asked for more"
     assert body["dashboard_profile"]["title"] == "Sales and Cost Performance"
+
+
+@pytest.mark.parametrize("first", [THREE_CHARTS, [_chart("Sales by Nothing", "NoSuchField", "Nowhere")]])
+def test_llm_is_asked_again_until_there_are_four_or_five_charts(analyze, first):
+    more = [_chart(*FOURTH_CHART), _chart("Cost by Sales Region", "CostAmount", "SalesOrganization"), *THREE_CHARTS]
+    body, _ = analyze({**ONE_OF_EACH, "charts": first, "more_charts": more})
+    assert analyze.kinds.count("charts") == 2
+    assert 4 <= len(body["recommended_charts"]) <= 5
+    assert all(c["selectionSource"] == "llm" for c in body["recommended_charts"])
 
 
 def test_technical_titles_are_replaced(analyze):

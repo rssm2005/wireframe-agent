@@ -279,7 +279,8 @@ class ChartRecommendationService:
                     f"YOU decide how many charts this model deserves: between {min_charts} and {max_charts}. Few measures and "
                     f"dimensions -> {min_charts}; several distinct business questions -> more. Every chart must answer a question no other "
                     "chart or KPI answers. Return them in reading order, most important first, and explain the number in `count_rationale`. "
-                    "With 3 charts mark 1 as primary, otherwise mark 2. NEVER fabricate metrics, fields, or calculations:\n"
+                    f"Never return fewer than {min_charts} charts: use other dimensions, a time trend or a second measure before stopping. "
+                    "Mark 2 charts as primary. NEVER fabricate metrics, fields, or calculations:\n"
                     if min_charts else
                     "Select up to 5 business-critical, non-redundant charts organized in a 2+3 business-first hierarchy "
                     "(recommend fewer if fewer genuinely useful insights exist; NEVER fabricate metrics, fields, or calculations):\n"
@@ -544,9 +545,11 @@ class ChartRecommendationService:
         # If Gemini returned some valid charts (< target_count), ask once for only the missing valid charts
         # (even if 0 candidates were rejected — the model may simply have returned fewer than 5).
         wanted = min(min_charts, target_count) if min_charts else target_count
-        if 0 < len(llm_recs) < wanted and isinstance(raw_list, list):
+        # With a minimum set, ask again even when none of the first charts was valid.
+        if (0 if min_charts else 1) <= len(llm_recs) < wanted and isinstance(raw_list, list):
             continuation_attempted = True
-            needed = wanted - len(llm_recs)
+            # One spare, so a single invalid suggestion does not leave the dashboard short.
+            needed = min(target_count, wanted + (1 if min_charts else 0)) - len(llm_recs)
             existing_sigs = [(r.measure, r.dimensions) for r in llm_recs]
             used_dims = {d for r in llm_recs for d in (r.dimensions or [])}
             eligible_dims = sorted(
