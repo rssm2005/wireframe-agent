@@ -177,11 +177,13 @@ class SyntheticBusinessDataGenerator:
         count: int = SYNTHETIC_RECORD_COUNT,
         seed: int = 42,
         allow_metadata_only: bool = False,
+        scenario: str = "mixed",
     ) -> List[Dict[str, Any]]:
         """
         Return `count` synthetic records tagged `__lineage="synthetic"` and
-        `__period="CY"|"PY"`. With no actual records the result is empty unless
-        `allow_metadata_only` is set (used when SAP returned no preview rows).
+        `__period="CY"|"PY"`. Supports `scenario`: "mixed" (default: growing,
+        declining, flat, and seasonal), "growth", "decline", or "flat".
+        With no actual records the result is empty unless `allow_metadata_only` is set.
         """
         if count <= 0 or (not actual_rows and not allow_metadata_only):
             return []
@@ -205,10 +207,32 @@ class SyntheticBusinessDataGenerator:
         rng.shuffle(order)
         # A gentle Pareto: earlier templates occur more often, so rankings look like real business.
         weights = [1.0 / (1 + rank) ** 0.45 for rank in range(len(order))]
-        month_shift = {m: rng.uniform(-0.06, 0.06) for m in months}
+        scen = (scenario or "mixed").strip().lower()
         season = {m: 1.0 + 0.16 * (1 if m in (3, 6, 9, 11, 12) else 0) - 0.12 * (1 if m in (1, 7, 8) else 0) + rng.uniform(-0.05, 0.05) for m in months}
-        base_growth = rng.uniform(0.07, 0.13)
-        template_shift = {i: rng.uniform(-0.16, 0.16) for i in order}
+        if scen == "growth":
+            base_growth = rng.uniform(0.06, 0.14)
+            month_shift = {m: rng.uniform(-0.04, 0.05) for m in months}
+            template_shift = {i: rng.uniform(-0.06, 0.10) for i in order}
+        elif scen == "decline":
+            base_growth = rng.uniform(-0.14, -0.05)
+            month_shift = {m: rng.uniform(-0.05, 0.03) for m in months}
+            template_shift = {i: rng.uniform(-0.08, 0.05) for i in order}
+        elif scen == "flat":
+            base_growth = rng.uniform(-0.005, 0.005)
+            month_shift = {m: rng.uniform(-0.01, 0.01) for m in months}
+            template_shift = {i: rng.uniform(-0.01, 0.01) for i in order}
+        else:
+            # Default "mixed": balanced positive, negative, and flat variation across segments/periods
+            base_growth = 0.0
+            month_shift = {
+                m: rng.uniform(-0.10, 0.10)
+                for m in months
+            }
+            bucket_choices = [-0.14, -0.06, 0.0, 0.07, 0.15]
+            template_shift = {
+                i: bucket_choices[pos % len(bucket_choices)] + rng.uniform(-0.02, 0.02)
+                for pos, i in enumerate(order)
+            }
 
         rows: List[Tuple[date, Dict[str, Any]]] = []
         for i in range(pair_count):
@@ -216,8 +240,12 @@ class SyntheticBusinessDataGenerator:
             month = months[i % len(months)]
             day = rng.randint(1, 28)
             dims_of_pair = dim_builder(t_idx, i)
-            growth = 1 + base_growth + template_shift[t_idx] + month_shift[month] + rng.uniform(-0.05, 0.05)
-            cy_vals, py_vals = values.pair(templates[t_idx], season[month] * rng.uniform(0.75, 1.3), max(0.7, growth))
+            if scen == "mixed":
+                # Deterministic cycle ensures positive, negative, and flat pairs always appear
+                growth = 1.0 + base_growth + template_shift[t_idx] + month_shift[month]
+            else:
+                growth = 1.0 + base_growth + template_shift[t_idx] + month_shift[month] + rng.uniform(-0.03, 0.03)
+            cy_vals, py_vals = values.pair(templates[t_idx], season[month] * rng.uniform(0.75, 1.3), max(0.5, min(1.6, growth)))
             for period, year, vals in (("CY", cy, cy_vals), ("PY", cy - 1, py_vals)):
                 if len(rows) >= count:
                     break
@@ -581,18 +609,5 @@ def build_synthetic_llm_sample(
 
 
 def synthetic_sample_prompt(sample: Optional[Dict[str, Any]]) -> str:
-    """Prompt section with the synthetic records, or an empty string without a sample."""
-    if not sample:
-        return ""
-    totals = "\n".join(
-        f"- {t['measure']}: CY {t['current_year']}, PY {t['prior_year']}, growth {t['growth_pct']}%" for t in sample["totals"]
-    )
-    return (
-        f"\n\nSYNTHETIC SAMPLE RECORDS ({sample['record_count']} generated records, NOT actual SAP data):\n"
-        "Use them to judge which measures and dimensions chart well: how many values a dimension has, how "
-        "concentrated it is, and how measures move from prior year (PY) to current year (CY). Values V1, V2, ... are "
-        "neutral codes. Do not quote these figures or codes in titles or explanations. Field names must still come "
-        "from the metadata.\n"
-        f"Totals:\n{totals}\n"
-        f"CSV columns: {','.join(sample['columns'])}\n{sample['table_csv']}\n"
-    )
+    """Hard-disabled: neither actual nor synthetic rows may be included in external LLM prompts."""
+    return ""

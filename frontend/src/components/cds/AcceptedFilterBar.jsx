@@ -104,7 +104,6 @@ const AcceptedFilterBar = ({
   return (
     <section className="sac-filter-container" aria-label="Dashboard Input Filters">
       <div className="sac-filter-main-row">
-        {badge && <span className="sac-badge" aria-hidden="true">{badge}</span>}
         <div className="sac-compact-filter-row">
           {visibleDefs.map((flt) => {
             const val = activeFilters[flt.id];

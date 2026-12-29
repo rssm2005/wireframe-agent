@@ -106,11 +106,49 @@ def _sanitize_model_parameters(model_parameters: Optional[Any]) -> List[Dict[str
     return params_out
 
 
+def _bucket_cardinality(distinct_count: Optional[int]) -> str:
+    if distinct_count is None:
+        return "unknown"
+    if distinct_count <= 5:
+        return "low"
+    if distinct_count <= 20:
+        return "medium"
+    return "high"
+
+
+def build_coarse_field_stats(
+    rows: Optional[List[Dict[str, Any]]],
+    model: ClassifiedModel,
+) -> Dict[str, Dict[str, Any]]:
+    """
+    Compute coarse, privacy-safe field stats locally:
+    ONLY cardinality bucket (low | medium | high | unknown) and null-presence flag (bool).
+    Never exposes row values, exact counts, exact totals, numeric distributions, or dates.
+    """
+    if not rows:
+        return {}
+    stats: Dict[str, Dict[str, Any]] = {}
+    for f in model.fields:
+        if f.is_hidden:
+            continue
+        name = f.technical_name
+        vals = [r.get(name) for r in rows]
+        has_nulls = any(v is None or (isinstance(v, str) and v.strip() == "") for v in vals)
+        non_null = {str(v) for v in vals if v is not None and not (isinstance(v, str) and v.strip() == "")}
+        stats[name] = {
+            "cardinality_bucket": _bucket_cardinality(len(non_null)),
+            "has_nulls": has_nulls,
+        }
+    return stats
+
+
 def build_sanitized_cds_context(
     model: ClassifiedModel,
     model_parameters: Optional[Any] = None,
+    coarse_stats: Optional[Dict[str, Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
-    """Build a single sanitized, metadata-only context dict (0 business rows, 0 parameter values)."""
+    """Build a single sanitized, metadata-only context dict (0 business rows, 0 parameter values, coarse stats only)."""
+    cs = coarse_stats or {}
     measures: List[Dict[str, Any]] = [
         {
             "technical_name": m.technical_name,
@@ -127,6 +165,7 @@ def build_sanitized_cds_context(
             "kpi_suitable": bool(m.kpi_suitable),
             "kpi_caveats": list(m.kpi_caveats or []),
             "safe_annotations": _extract_safe_annotations(m),
+            "has_nulls": bool(cs.get(m.technical_name, {}).get("has_nulls", False)) if m.technical_name in cs else None,
         }
         for m in model.measures
         if not m.is_hidden
@@ -141,6 +180,8 @@ def build_sanitized_cds_context(
             "is_key": bool(d.is_key),
             "role": d.role.value,
             "time_granularity": _infer_time_granularity(d),
+            "cardinality_bucket": cs.get(d.technical_name, {}).get("cardinality_bucket", "unknown"),
+            "has_nulls": bool(cs.get(d.technical_name, {}).get("has_nulls", False)) if d.technical_name in cs else None,
         }
         for d in {x.technical_name: x for x in [*model.time_dimensions, *model.dimensions]}.values()
         if not d.is_hidden
@@ -169,6 +210,7 @@ def build_sanitized_cds_context(
         "relationships": relationships,
         "model_parameters": _sanitize_model_parameters(model_parameters),
         "data_rows_included": 0,
+        "synthetic_rows_included": 0,
     }
 
 

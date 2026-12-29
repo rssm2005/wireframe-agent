@@ -799,7 +799,7 @@ def recommend_kpis(
     }
 
     system_prompt = f"""You are a universal enterprise SAP Analytics & BI Consultant.
-Analyze the provided CDS metadata and, when present, the synthetic sample records (actual SAP rows are never provided). Never assume a predefined domain, model name, or industry.
+Analyze the provided sanitized CDS metadata only (neither actual nor synthetic data rows are ever provided). Never assume a predefined domain, model name, or industry.
 
 First, infer the CDS view's business domain, core business process, key analytical questions, meaningful measures/dimensions, and currency/unit conventions purely from the metadata.
 

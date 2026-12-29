@@ -70,7 +70,6 @@ const ChartCard = ({
         <div className="sac-card-header-right">
           {unitNote && <span className="sac-card-unit-note">{unitNote}</span>}
           {headerExtra}
-          {badge && <span className="sac-badge" aria-hidden="true">{badge}</span>}
         </div>
       </div>
 

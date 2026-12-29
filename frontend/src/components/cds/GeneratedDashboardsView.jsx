@@ -54,19 +54,22 @@ import KPICard from '../sac/KPICard';
 import KPIDiagnosticPanel from './KPIDiagnosticPanel';
 import ChartCard from '../sac/ChartCard';
 import AnalyticalTable from '../sac/AnalyticalTable';
-import DashboardFooter from '../sac/DashboardFooter';
 import BlueprintViewer from './BlueprintViewer';
 import KPIEditorDrawer from './KPIEditorDrawer';
 import ReactECharts from 'echarts-for-react';
 
 const isPicked = (val) => (Array.isArray(val) ? val.length > 0 : Boolean(val) && val !== 'ALL');
 
-/** Sample rows every wireframe is drawn from. Actual SAP rows are never shown as dashboard figures. */
-const sampleRowsOf = (an) => (
-  an?.synthetic_rows?.length
+/** Rows for the active dashboard mode: 'exploratory' (synthetic preview) or 'actual' (local SAP rows). */
+const sampleRowsOf = (an, mode = 'exploratory') => {
+  if (mode === 'actual') {
+    if (Array.isArray(an?.actual_rows) && an.actual_rows.length > 0) return an.actual_rows;
+    return (an?.exploratory_rows || []).filter((r) => r.__lineage === 'actual');
+  }
+  return an?.synthetic_rows?.length
     ? an.synthetic_rows
-    : (an?.exploratory_rows || []).filter((r) => r.__lineage === 'synthetic')
-);
+    : (an?.exploratory_rows || []).filter((r) => r.__lineage === 'synthetic');
+};
 
 const GeneratedDashboardsView = ({
   generatedDashboards = [],
@@ -76,6 +79,7 @@ const GeneratedDashboardsView = ({
   apiBase = '',
 }) => {
   const [activeIdx, setActiveIdx] = useState(0);
+  const [lineageMode, setLineageMode] = useState('exploratory'); // 'exploratory' | 'actual'
   const [isEditMode, setIsEditMode] = useState(false);
   const [showUnsavedModal, setShowUnsavedModal] = useState(false);
   const [generatedAt] = useState(() => new Date());
@@ -138,7 +142,7 @@ const GeneratedDashboardsView = ({
     () => resolveModelSemantics(primaryAnalysis?.classified_model, { kpis: [] }),
     [primaryAnalysis],
   );
-  const allPrimaryRows = useMemo(() => sampleRowsOf(primaryAnalysis), [primaryAnalysis]);
+  const allPrimaryRows = useMemo(() => sampleRowsOf(primaryAnalysis, lineageMode), [primaryAnalysis, lineageMode]);
   const filterSlots = useMemo(() => {
     const dims = (primaryAnalysis?.classified_model?.dimensions || []).filter((d) => !d.is_hidden);
     const seenFields = new Set();
@@ -206,7 +210,9 @@ const GeneratedDashboardsView = ({
     const defs = rawAccepted.map((flt) => {
       const merged = { ...flt, ...(overrides[flt.filter_id] || {}) };
       const field = merged.derivedFromDateField || merged.technicalFieldName;
-      const modelRows = merged.source_model_id ? sampleRowsOf(getAnalysisForModel(merged.source_model_id)) : allPrimaryRows;
+      const modelRows = merged.source_model_id
+        ? sampleRowsOf(getAnalysisForModel(merged.source_model_id), lineageMode)
+        : allPrimaryRows;
       const opts = Array.from(
         new Set(
           modelRows
@@ -226,7 +232,7 @@ const GeneratedDashboardsView = ({
     // Year and month lead the filter bar, because they drive the CY vs PY comparison.
     const order = (f) => (f.grain === 'year' ? 0 : f.grain === 'month' ? 1 : 2);
     return defs.sort((a, b) => order(a) - order(b));
-  }, [activeDash, localFilterOverridesByDash, allPrimaryRows]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [activeDash, localFilterOverridesByDash, allPrimaryRows, lineageMode]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // A year filter picks the current year. The year before it stays available for the comparison.
   const yearFilterIds = new Set([
@@ -277,7 +283,7 @@ const GeneratedDashboardsView = ({
   /** Filtered rows of one model, split into current and prior year. */
   const splitForModel = (modelId) => {
     const an = getAnalysisForModel(modelId);
-    const base = sampleRowsOf(an);
+    const base = sampleRowsOf(an, lineageMode);
     const linked = Object.fromEntries(Object.entries(linkedSelections).filter(([f]) => timeGrain(f) !== 'year'));
     const rows = filterRowsByLinkedSelections(applyAcceptedFiltersToRows(base, modelId), linked);
     const fields = resolvePeriodFields(an?.classified_model, base);
@@ -1199,7 +1205,11 @@ const GeneratedDashboardsView = ({
       || (intel?.business_direction && intel.business_direction !== 'unclassified' ? intel.business_direction : null);
     const result = evaluateKpiWithStatus(rows, k, mObj);
     const { value, prior, growth: change } = buildKpiView({
-      name: k.kpi_name, split, evalFn: (set) => evalKpiValue(set, k, mObj),
+      name: k.kpi_name,
+      split,
+      evalFn: (set) => evalKpiValue(set, k, mObj),
+      direction: llmDir,
+      isPercentMetric: isPct,
     });
     const hasValue = value !== null && value !== undefined;
     return {
@@ -1241,11 +1251,24 @@ const GeneratedDashboardsView = ({
   ];
 
   const insightText = (() => {
+    const cleanNoun = (raw) => String(raw || '')
+      .replace(/\b(L\d+\s*)?(Name|Description|Text|Code|ID|Key)\b/gi, '')
+      .replace(/\b(Total|Amount|Value|Sum)\b/gi, '')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .toLowerCase();
     const lead = activeDash?.kpi_widgets?.length ? buildKpiModel(activeDash.kpi_widgets[0]) : null;
     const parts = [];
     if (lead?.change.label) {
-      const verb = lead.change.pct > 0 ? 'up' : lead.change.pct < 0 ? 'down' : 'unchanged';
-      parts.push(`${lead.name} is ${verb}${lead.change.pct ? ` ${Math.abs(lead.change.pct).toFixed(1)}%` : ''} on the prior year`);
+      const subjectRaw = cleanNoun(lead.name) || lead.name;
+      const subject = subjectRaw.charAt(0).toUpperCase() + subjectRaw.slice(1);
+      if (lead.change.pct > 0) {
+        parts.push(`${subject} grew ${Math.abs(lead.change.pct).toFixed(1)}% year over year`);
+      } else if (lead.change.pct < 0) {
+        parts.push(`${subject} declined ${Math.abs(lead.change.pct).toFixed(1)}% year over year`);
+      } else {
+        parts.push(`${subject} remained flat year over year`);
+      }
     }
     const ranked = [...primaryCharts, ...supportingCharts]
       .map((cw) => buildChartModel(cw, 'primary'))
@@ -1253,7 +1276,17 @@ const GeneratedDashboardsView = ({
     if (ranked && ranked.fields[ranked.meas]?.additivity === 'additive') {
       const total = sumField(ranked.split.current, ranked.meas);
       if (total > 0 && ranked.view.current[0] > 0) {
-        parts.push(`${ranked.view.labels[0]} leads ${humanizeTechnicalField(ranked.dim)} with ${((ranked.view.current[0] / total) * 100).toFixed(1)}% of ${humanizeTechnicalField(ranked.meas)}`);
+        const sharePct = ((ranked.view.current[0] / total) * 100).toFixed(1);
+        const measNoun = cleanNoun(humanizeTechnicalField(ranked.meas)) || 'total';
+        const dimNoun = cleanNoun(humanizeTechnicalField(ranked.dim)) || 'category';
+        const niceDim = /product|material|hierarchy/i.test(dimNoun)
+          ? 'product category'
+          : /region|country|territory/i.test(dimNoun)
+            ? 'region'
+            : /customer|sold\s*to|party/i.test(dimNoun)
+              ? 'customer'
+              : dimNoun;
+        parts.push(`${ranked.view.labels[0]} contributed ${sharePct}% of total ${measNoun}, making it the leading ${niceDim}`);
       }
     }
     return parts.join('. ');
@@ -1333,7 +1366,6 @@ const GeneratedDashboardsView = ({
   const metadataCharts = [...primaryCharts, ...supportingCharts]
     .filter((cw) => cw.chart?.selectionSource === 'deterministic_fallback').length;
   const chartCount = primaryCharts.length + supportingCharts.length;
-  const badgeFor = (cw) => (cw === primaryCharts[0] ? 2 : cw === supportingCharts[0] ? 3 : null);
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', flex: 1, minWidth: 0, width: '100%', height: '100%', overflow: 'hidden' }}>
@@ -1367,9 +1399,51 @@ const GeneratedDashboardsView = ({
               </button>
             ))}
           </div>
-          <span className="sac-nav-updated">
-            Updated {generatedAt.toLocaleString('en-GB', { day: '2-digit', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' })}
-          </span>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '10px', marginLeft: 'auto' }}>
+            <div
+              role="group"
+              aria-label="Data source mode"
+              style={{
+                display: 'inline-flex',
+                border: '1px solid #C8D8E8',
+                borderRadius: '4px',
+                overflow: 'hidden',
+                fontSize: '0.68rem',
+                fontWeight: 600,
+              }}
+            >
+              <button
+                type="button"
+                onClick={() => setLineageMode('exploratory')}
+                style={{
+                  border: 'none',
+                  padding: '3px 8px',
+                  cursor: 'pointer',
+                  background: lineageMode === 'exploratory' ? '#1769C2' : '#FFFFFF',
+                  color: lineageMode === 'exploratory' ? '#FFFFFF' : '#334155',
+                }}
+              >
+                Synthetic
+              </button>
+              <button
+                type="button"
+                onClick={() => setLineageMode('actual')}
+                style={{
+                  border: 'none',
+                  borderLeft: '1px solid #C8D8E8',
+                  padding: '3px 8px',
+                  cursor: 'pointer',
+                  background: lineageMode === 'actual' ? '#1769C2' : '#FFFFFF',
+                  color: lineageMode === 'actual' ? '#FFFFFF' : '#334155',
+                }}
+              >
+                Actual SAP
+              </button>
+            </div>
+            <span className="sac-nav-updated">
+              Updated {generatedAt.toLocaleString('en-GB', { day: '2-digit', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' })}
+            </span>
+          </div>
         </nav>
 
         <div className="sac-workspace-row">
@@ -1391,7 +1465,6 @@ const GeneratedDashboardsView = ({
                 defaultText={filterDefaultText}
                 optionText={filterOptionText}
                 apiBase={apiBase}
-                badge={1}
               />
             ) : (
               <GlobalFilterBar
@@ -1478,7 +1551,7 @@ const GeneratedDashboardsView = ({
 
             <div className="sac-page-content">
               {activeDash.kpi_widgets?.length > 0 && (
-                <KPIGrid count={Math.min(7, activeDash.kpi_widgets.length)} badge={4}>
+                <KPIGrid count={Math.min(7, activeDash.kpi_widgets.length)}>
                   {activeDash.kpi_widgets.map((kw) => {
                     const { k, result: evalResult, value: displayVal, formatted, unit: kpiUnit, priorText, change, llmDir, intel, mObj } = buildKpiModel(kw);
                     const unavailableHint = evalResult.status === 'unverified'
@@ -1562,7 +1635,7 @@ const GeneratedDashboardsView = ({
                       >
                         {primaryCharts.map((cw, idx) => (
                           <div key={cw.widget_id} className="sac-dashboard-chart-cell">
-                            {renderChartWidget(cw, idx === 0 ? 7 : 5, badgeFor(cw))}
+                            {renderChartWidget(cw, idx === 0 ? 7 : 5)}
                           </div>
                         ))}
                       </div>
@@ -1574,7 +1647,7 @@ const GeneratedDashboardsView = ({
                       >
                         {supportingCharts.map((cw) => (
                           <div key={cw.widget_id} className="sac-dashboard-chart-cell">
-                            {renderChartWidget(cw, 4, badgeFor(cw))}
+                            {renderChartWidget(cw, 4)}
                           </div>
                         ))}
                       </div>
@@ -1602,17 +1675,6 @@ const GeneratedDashboardsView = ({
                 </div>
               )}
             </div>
-
-            <DashboardFooter
-              pageNum={activeIdx + 1}
-              totalPages={generatedDashboards.length}
-              rowCount={shownRowCount}
-              llmRowsSent={llmRowsShared}
-              notes={footerNotes}
-              sourceText={metadataCharts === 0
-                ? 'Charts chosen by the LLM'
-                : `Charts: ${chartCount - metadataCharts} chosen by the LLM, ${metadataCharts} from metadata rules`}
-            />
           </div>
         </div>
       </div>

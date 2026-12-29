@@ -287,11 +287,13 @@ class ChartRecommendationService:
                 "5. STRICT TABLE EXCLUSION: NEVER recommend `table`, `scorecard`, or `reconciliation_table` inside the 5 analytical chart positions.\n"
                 "6. CUSTOMER-FACING DIMENSIONS: Prefer human-readable name/description dimensions (e.g., customer name, organization description, product description) over opaque technical IDs/codes whenever available in the metadata. NEVER use UUIDs or document numbers as primary chart dimensions.\n"
                 "7. Enforce compatible currencies and aggregations (never SUM non-additive measures, never mix incompatible currencies).\n"
-                "8. Write specific, executive-ready `businessTitle`s communicating the business question or insight "
-                "(e.g., 'Revenue Contribution by Product Category', 'Monthly Collection Performance', 'Customers with Highest Outstanding Receivables'). "
-                "Avoid generic titles like 'Sales by Category', 'Data Overview', or 'Amount Analysis'.\n"
+                "8. Write concise, descriptive enterprise `businessTitle`s (3-8 words, max 60 chars) — NOT conversational questions.\n"
+                "   - Lead with the measure, followed by the dimension (e.g., 'Sales Revenue by Region', 'Gross Margin by Product Category', "
+                "'Sales Revenue by Customer', 'Cost of Goods Sold by Material Group').\n"
+                "   - For time-based charts, use 'Monthly', 'Quarterly', or 'Yearly' (e.g., 'Monthly Net Sales Performance', 'Gross Margin by Year').\n"
+                "   - Avoid generic titles like 'Performance Analysis' or 'Data Distribution', raw CDS field names, or invented meanings.\n"
                 "Charts with a time dimension or a category show the current year next to the prior year, with growth %. "
-                "Use the synthetic sample, when present, to avoid dimensions with one value or with too many values.\n"
+                "Use the provided coarse cardinality buckets (`low`, `medium`, `high`) to avoid dimensions with too many values.\n"
                 "9. Return ONLY valid JSON: {\"business_process_summary\": ..., \"target_audience\": ..., \"charts\": [{"
                 "\"analytical_question\": ..., \"business_objective\": ..., \"businessTitle\": ..., \"businessDescription\": ..., "
                 "\"business_purpose\": ..., \"chart_type\": ..., \"measure\": ..., \"secondary_measure\": null|string, "
@@ -374,9 +376,17 @@ class ChartRecommendationService:
                         continue
                     m_obj = meas_map[m_id]
                     agg = str(item.get("aggregation") or m_obj.aggregation or "SUM").upper()
-                    if agg == "SUM" and m_obj.additivity == Additivity.NON_ADDITIVE:
-                        rejected_reasons.append({"title": cand_label, "reason": f"non_additive_sum:{m_id}"})
+                    sem_err = self._check_measure_semantic_validity(m_obj, agg, model)
+                    if sem_err is not None:
+                        rejected_reasons.append({"title": cand_label, "reason": sem_err})
                         continue
+                    if sec_id:
+                        sec_obj = meas_map[sec_id]
+                        sec_agg = str(sec_obj.aggregation or "SUM").upper()
+                        sec_sem_err = self._check_measure_semantic_validity(sec_obj, sec_agg, model)
+                        if sec_sem_err is not None:
+                            rejected_reasons.append({"title": cand_label, "reason": f"secondary_{sec_sem_err}"})
+                            continue
                     if low_raw_type in ("scatterplot", "bubble"):
                         if not sec_id:
                             rejected_reasons.append({"title": cand_label, "reason": "scatter_requires_two_measures"})
@@ -581,16 +591,22 @@ class ChartRecommendationService:
                             rejected_reasons.append({"title": cand_label, "reason": "continuation_donut_on_time_dimension"})
                             continue
                         m_obj = meas_map[m_id]
+                        agg = str(item.get("aggregation") or m_obj.aggregation or "SUM").upper()
+                        sem_err = self._check_measure_semantic_validity(m_obj, agg, model)
+                        if sem_err is not None:
+                            rejected_reasons.append({"title": cand_label, "reason": f"continuation_{sem_err}"})
+                            continue
                         if sec_id:
                             sec_obj = meas_map[sec_id]
+                            sec_agg = str(sec_obj.aggregation or "SUM").upper()
+                            sec_sem_err = self._check_measure_semantic_validity(sec_obj, sec_agg, model)
+                            if sec_sem_err is not None:
+                                rejected_reasons.append({"title": cand_label, "reason": f"continuation_secondary_{sec_sem_err}"})
+                                continue
                             compat = self._check_pair_currency_compatibility(m_obj, sec_obj, model)
                             if compat is not None:
                                 rejected_reasons.append({"title": cand_label, "reason": f"continuation_{compat}"})
                                 continue
-                        agg = str(item.get("aggregation") or m_obj.aggregation or "SUM").upper()
-                        if agg == "SUM" and m_obj.additivity == Additivity.NON_ADDITIVE:
-                            rejected_reasons.append({"title": cand_label, "reason": f"continuation_non_additive_sum:{m_id}"})
-                            continue
                         sig = (m_id, sec_id or "", tuple(dims_list))
                         if sig in llm_seen:
                             rejected_reasons.append({"title": cand_label, "reason": f"continuation_duplicate_signature:{m_id}:{sec_id or ''}:{dims_list}"})
@@ -853,6 +869,58 @@ class ChartRecommendationService:
             })
             self.last_rejection_diagnostics = diag
         return out
+
+    @staticmethod
+    def _check_measure_semantic_validity(m_obj, agg: str, model: ClassifiedModel) -> Optional[str]:
+        """
+        Reject unverified non-additive, percentage/ratio, and DSO/duration-ratio measures
+        unless CDS metadata explicitly verifies AVG semantics or a numerator/denominator formula.
+        Reuses existing `calculated_measures.is_currency_field_metadata` and
+        `is_percentage_field_metadata` metadata checks without misclassifying additive
+        monetary amounts like `GrossMarginInEUR`.
+        """
+        from agents.calculated_measures import is_currency_field_metadata, is_percentage_field_metadata
+
+        m_id = m_obj.technical_name
+        eff_agg = (agg or "").strip().upper()
+        meta_agg = str(m_obj.aggregation or "").strip().upper()
+        anns = m_obj.annotations or {}
+        has_formula = bool(
+            anns.get("AnalyticsDetails.query.formula")
+            or anns.get("Aggregation.referenceElement")
+            or (hasattr(m_obj, "numerator_field") and getattr(m_obj, "numerator_field") and getattr(m_obj, "denominator_field"))
+        )
+        explicit_verified_avg = (
+            meta_agg == "AVG"
+            and str(anns.get("Aggregation.verified", "")).strip().lower() not in ("false", "0", "no")
+        ) or (
+            str(anns.get("Aggregation.default") or anns.get("DefaultAggregation") or "").strip().lstrip("#").upper() == "AVG"
+        )
+
+        # Explicitly non-additive measure cannot be SUMmed
+        if eff_agg == "SUM" and m_obj.additivity == Additivity.NON_ADDITIVE:
+            return f"non_additive_sum:{m_id}"
+
+        # DSO / DPO / DIO duration-ratio check
+        name_low = m_id.lower()
+        is_dso_like = bool(re.search(r"dayssalesoutstanding|days_sales_outstanding|\bdso\b|\bdpo\b|\bdio\b", name_low))
+        if is_dso_like and not (explicit_verified_avg or has_formula):
+            return f"unverified_dso_aggregation:{m_id}"
+
+        # Percentage / utilization / ratio check (additive monetary amounts like GrossMarginInEUR are excluded)
+        is_currency = is_currency_field_metadata(m_obj)
+        sem_low = (m_obj.semantic_type or "").strip().lower()
+        is_pct = is_percentage_field_metadata(m_obj) or (
+            not is_currency
+            and (
+                sem_low in ("ratio", "percentage", "percent")
+                or bool(re.search(r"(?:pct|percent|percentage|ratio)$", name_low))
+            )
+        )
+        if is_pct and not (explicit_verified_avg or has_formula):
+            return f"unverified_percentage_aggregation:{m_id}"
+
+        return None
 
     @staticmethod
     def _check_pair_currency_compatibility(m_obj, sec_obj, model: ClassifiedModel) -> Optional[str]:

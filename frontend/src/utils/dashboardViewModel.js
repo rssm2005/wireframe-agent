@@ -108,17 +108,19 @@ export function splitCurrentPrior(rows = [], periodFields = {}, years = []) {
 }
 
 /** Growth of `current` over `prior` with the label, sign and colour used everywhere. */
-export function growth(name, current, prior) {
-  const res = evaluateComparison(name, current, prior);
+export function growth(name, current, prior, options = {}) {
+  const curNum = current === null || current === undefined || current === '' ? null : Number(current);
+  const priNum = prior === null || prior === undefined || prior === '' ? null : Number(prior);
+  const res = evaluateComparison(name, curNum, priNum, options);
   return res.hasComparison
-    ? { pct: res.delta, label: res.label, status: res.status, color: res.color }
-    : { pct: null, label: '', status: 'unavailable', color: null };
+    ? { pct: res.delta, label: res.label, status: res.status, color: res.color, unit: res.varianceUnit }
+    : { pct: null, label: '', status: 'unavailable', color: null, unit: options.isPercentMetric ? 'pp' : '%' };
 }
 
-export function buildKpiView({ name, split, evalFn }) {
+export function buildKpiView({ name, split, evalFn, direction = null, isPercentMetric = false }) {
   const value = evalFn(split.current);
   const prior = split.prior.length ? evalFn(split.prior) : null;
-  return { value, prior, growth: growth(name, value, prior) };
+  return { value, prior, growth: growth(name, value, prior, { direction, isPercentMetric }) };
 }
 
 const round = (v) => (v === null || v === undefined || !Number.isFinite(v) ? null : Number(v.toFixed(2)));

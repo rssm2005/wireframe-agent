@@ -28,7 +28,7 @@ from adapters import CDSConsumptionViewAdapter, CDSMetadataExtractionService
 from agents.profiler import profile_fields
 from agents.classifier import classify_model
 from agents.kpi_recommender import recommend_kpis, KpiRecommendation
-from agents.cds_metadata_context import build_sanitized_cds_context
+from agents.cds_metadata_context import build_coarse_field_stats, build_sanitized_cds_context
 from clients.llm_client import (
     LLM_REQUEST_DEADLINE_SECONDS,
     get_llm_concurrency_stats,
@@ -279,8 +279,15 @@ async def cds_analyze_single_model(req: CDSAnalyzeModelRequest):
     privacy_report = cds_preview_service.apply_privacy_policy(actual_rows, classified, policy)
     synthetic_rows, lineage = _build_synthetic_rows(actual_rows, classified, req, origin, is_live, fetch_note)
     exploratory_rows = [*actual_rows, *synthetic_rows]
-    # Only generated records, with neutral codes, are prepared for the LLM.
-    synthetic_sample = build_synthetic_llm_sample(synthetic_rows, classified) if synthetic_rows else None
+    # Hard privacy rule: NEVER send actual or synthetic business rows to external LLMs.
+    # Only structural metadata, coarse cardinality buckets (low/medium/high), and null-presence flags are sent.
+    coarse_stats = build_coarse_field_stats(actual_rows or synthetic_rows, classified)
+    shared_cds_context = build_sanitized_cds_context(
+        classified,
+        model_parameters=pkg.metadata.model_annotations.get("parameters"),
+        coarse_stats=coarse_stats,
+    )
+    synthetic_sample = None
 
     columns = [
         {
@@ -316,8 +323,8 @@ async def cds_analyze_single_model(req: CDSAnalyzeModelRequest):
     def _timed_kpis():
         t0 = time.perf_counter()
         res = recommend_kpis(
-            classified, 5, 6, shared_cds_context, kpi_deadline,
-            synthetic_sample=synthetic_sample, ensure_minimum=True,
+            classified, 1, 6, shared_cds_context, kpi_deadline,
+            synthetic_sample=None, ensure_minimum=False,
         )
         return res, round((time.perf_counter() - t0) * 1000, 1)
 
@@ -326,7 +333,7 @@ async def cds_analyze_single_model(req: CDSAnalyzeModelRequest):
         res = chart_service.recommend(
             classified, understanding, max_charts=5,
             prepared_context=shared_cds_context, deadline_monotonic=chart_deadline,
-            synthetic_sample=synthetic_sample,
+            synthetic_sample=None,
         )
         return res, round((time.perf_counter() - t0) * 1000, 1)
 
@@ -335,7 +342,7 @@ async def cds_analyze_single_model(req: CDSAnalyzeModelRequest):
         res = recommend_input_filters(
             classified, understanding, 6,
             prepared_context=shared_cds_context, deadline_monotonic=filter_deadline,
-            synthetic_sample=synthetic_sample, ensure_minimum=5,
+            synthetic_sample=None, ensure_minimum=0,
         )
         return res, round((time.perf_counter() - t0) * 1000, 1)
 
@@ -380,15 +387,8 @@ async def cds_analyze_single_model(req: CDSAnalyzeModelRequest):
         chart_recommendation_ms = 0.0
     else:
         recommended_charts, chart_recommendation_ms = chart_outcome
-    recommended_charts = chart_service.top_up_from_metadata(
-        recommended_charts,
-        classified,
-        target_count=5,
-        cardinality={
-            f.technical_name: len({str(r.get(f.technical_name)) for r in synthetic_rows})
-            for f in classified.dimensions
-        } if synthetic_rows else None,
-    )
+    # Automatic top_up_from_metadata() intentionally removed per architecture decision:
+    # accept only validated LLM recommendations (<=5) with zero filler charts.
 
     filter_status = "ok"
     filter_error = None
@@ -462,11 +462,7 @@ async def cds_analyze_single_model(req: CDSAnalyzeModelRequest):
         "shared_context_field_count": len(shared_cds_context["measures"]) + len(shared_cds_context["dimensions"]),
     }
 
-    synthetic_rows_sent = (
-        synthetic_sample["record_count"]
-        if synthetic_sample and any(int(t.get("attempts") or 0) > 0 for t in ai_execution_trace)
-        else 0
-    )
+    synthetic_rows_sent = 0
 
     return {
         "model_id": classified.model_id,

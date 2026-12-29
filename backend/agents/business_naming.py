@@ -151,7 +151,11 @@ def _validate_business_title(
     dimension: Optional[ClassifiedField],
 ) -> bool:
     """Validate that a generated title is clean, non-technical, and does not fabricate unsupported claims."""
-    if not title or len(title.strip()) < 4 or len(title.strip()) > 72:
+    cleaned_title = title.strip()
+    if len(cleaned_title) < 4 or len(cleaned_title) > 60:
+        return False
+    # Descriptive enterprise titles only — reject conversational questions
+    if cleaned_title.endswith("?") or re.match(r"^(which|how|what|where|why|who|when)\b", cleaned_title, re.IGNORECASE):
         return False
     tech_names = [measure.technical_name] + ([dimension.technical_name] if dimension else [])
     if contains_technical_token(title, tech_names):
@@ -327,12 +331,16 @@ def enrich_chart_titles_with_llm(
 
     system_prompt = (
         "You are an SAP Analytics Cloud BI Architect.\n"
-        "Generate concise, executive-friendly `businessTitle` and 1-sentence `businessDescription` for each chart.\n"
+        "Generate concise, descriptive enterprise `businessTitle` (3-8 words, max 60 characters) "
+        "and a 1-sentence `businessDescription` for each chart.\n"
         "Rules:\n"
-        "1. NEVER include raw technical CDS field names, CamelCase tokens, or underscores.\n"
-        "2. Use 'Trend' for time-based charts, 'By <Dimension>' for categorical comparisons, and 'Distribution by <Dimension>' for donut/pie charts.\n"
-        "3. Do NOT claim profit, margin, or revenue unless the measure metadata supports it.\n"
-        "4. Return ONLY JSON: {\"charts\": [{\"chart_id\": ..., \"businessTitle\": ..., \"businessDescription\": ...}]}."
+        "1. NEVER use conversational questions (no 'Which...', 'How...', 'What...', or '?').\n"
+        "2. Lead with the measure followed by the dimension (e.g., 'Sales Revenue by Region', "
+        "'Gross Margin by Product Category', 'Sales Revenue by Customer', 'Monthly Net Sales Performance').\n"
+        "3. Use 'Monthly', 'Quarterly', or 'Yearly' for time-based analysis.\n"
+        "4. NEVER include raw technical CDS field names, CamelCase tokens, underscores, or generic titles like 'Performance Analysis'.\n"
+        "5. Do NOT claim profit, margin, or revenue unless the measure metadata supports it, and do NOT invent conclusions.\n"
+        "6. Return ONLY JSON: {\"charts\": [{\"chart_id\": ..., \"businessTitle\": ..., \"businessDescription\": ...}]}."
     )
     user_prompt = f"Charts:\n{json.dumps(payload_items, indent=2)}"
     trace = AIExecutionTraceEntry(component_name="chart_titles", status="fallback")

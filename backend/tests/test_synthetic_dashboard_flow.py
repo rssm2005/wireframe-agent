@@ -114,23 +114,30 @@ ONE_OF_EACH = {
 
 def test_all_eighty_synthetic_records_and_no_actual_record_reach_the_llm(analyze):
     body, prompts = analyze(ONE_OF_EACH)
-    assert body["llm_data_sharing"] == {"actual_rows_sent": 0, "synthetic_rows_sent": 80}
+    # Exactly 80 synthetic records generated locally
+    assert len(body["synthetic_rows"]) == 80
+    # Zero actual and zero synthetic records sent to external LLMs
+    assert body["llm_data_sharing"] == {"actual_rows_sent": 0, "synthetic_rows_sent": 0}
+    assert prompts, "Expected outbound LLM prompts to be captured"
     for prompt in prompts:
         assert SECRET not in prompt
-    # The KPI, chart and filter prompts each carry the full sample; short follow-ups do not repeat it.
-    full = [p for p in prompts if p.count("\nCY,") == 40 and p.count("\nPY,") == 40]
-    assert len(full) == 3
+        assert "SYNTHETIC SAMPLE RECORDS (" not in prompt
+        assert "CSV columns:" not in prompt
+        assert "\nCY," not in prompt
+        assert "\nPY," not in prompt
 
 
 def test_short_llm_answers_are_topped_up_and_labelled(analyze):
     body, _ = analyze(ONE_OF_EACH)
-    assert 5 <= len(body["scored_kpis"]) <= 6
+    # Variable counts within approved caps — no automatic filler injection
+    assert 1 <= len(body["scored_kpis"]) <= 6
     assert body["scored_kpis"][0]["kpi"]["kpi_name"] == "Net Revenue"
     charts = body["recommended_charts"]
-    assert len(charts) == 5
-    assert sum(c["selectionSource"] == "deterministic_fallback" for c in charts) == 4
-    assert [c["story_layer"] for c in charts].count("primary") == 2
-    assert len(body["recommended_filters"]) >= 5
+    assert len(charts) == 1
+    assert charts[0]["selectionSource"] == "llm"
+    assert not any(c["selectionSource"] == "deterministic_fallback" for c in charts)
+    assert len(charts) <= 5
+    assert 1 <= len(body["recommended_filters"]) <= 6
 
 
 def test_dimensions_are_never_offered_as_summed_kpis(analyze):

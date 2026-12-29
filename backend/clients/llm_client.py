@@ -406,7 +406,17 @@ def _sanitize_error_summary(exc: Exception) -> str:
 
 
 _FORBIDDEN_BUSINESS_DATA_KEY_RE = re.compile(
-    r'"(?:actual_rows|sample_rows|exploratory_rows|synthetic_rows|preloaded_actual_rows|actual_records|actual_records_by_model)"\s*:\s*\[\s*\{',
+    r'"(?:actual_rows|sample_rows|exploratory_rows|synthetic_rows|synthetic_sample|preloaded_actual_rows|actual_records|actual_records_by_model|business_rows|raw_rows|table_csv)"\s*:\s*(?:\[\s*(?:\{|"|\d|-|true|false)|"[^"]{10,})',
+    flags=re.IGNORECASE,
+)
+
+_FORBIDDEN_SYNTHETIC_PROMPT_RE = re.compile(
+    r'(?:SYNTHETIC SAMPLE RECORDS\s*\(|CSV columns\s*:|/Date\(\s*-?\d+\s*\)/)',
+    flags=re.IGNORECASE,
+)
+
+_POSTING_DATE_ROW_RE = re.compile(
+    r'(?:"(?:posting_?date|document_?date|billing_?date|created_?on|due_?date|actual_?date)"\s*:\s*"(?:19|20)\d{2}[-./]?\d{2}[-./]?\d{2}")',
     flags=re.IGNORECASE,
 )
 
@@ -419,14 +429,24 @@ def assert_no_business_records(system_prompt: str, user_prompt: str) -> None:
     """
     Centralized outbound privacy guard executed before every external LLM request.
 
-    Blocks JSON payloads carrying non-empty business-record arrays under forbidden
-    row/record collection keys while allowing legitimate metadata, aggregate statistics,
-    and structural CDS information (including empty arrays like `"sample_rows": []`).
+    Blocks JSON payloads carrying non-empty business-record arrays/lists/CSV strings
+    under forbidden row/record keys, synthetic CSV sample blocks, SAP `/Date(...)/`
+    tokens, and actual posting-date values while allowing legitimate structural CDS
+    metadata, coarse cardinality buckets, and null-presence flags (including empty
+    arrays like `"sample_rows": []`).
     """
     for text in (system_prompt or "", user_prompt or ""):
         if _FORBIDDEN_BUSINESS_DATA_KEY_RE.search(text):
             raise LLMPrivacyViolationError(
-                "Outbound LLM request blocked by privacy guard: prompt contains forbidden business-record rows."
+                "Outbound LLM request blocked by privacy guard: prompt contains forbidden business-record payload."
+            )
+        if _FORBIDDEN_SYNTHETIC_PROMPT_RE.search(text):
+            raise LLMPrivacyViolationError(
+                "Outbound LLM request blocked by privacy guard: prompt contains synthetic/CSV records or SAP date tokens."
+            )
+        if _POSTING_DATE_ROW_RE.search(text):
+            raise LLMPrivacyViolationError(
+                "Outbound LLM request blocked by privacy guard: prompt contains actual posting-date value."
             )
 
 

@@ -125,7 +125,10 @@ const AnalyticalTable = ({
 
       <div
         className="sac-card-body sac-table-scroll"
-        style={height && height !== 'auto' ? { height: `${height}px` } : undefined}
+        style={{
+          overflowX: 'auto',
+          ...(height && height !== 'auto' ? { height: `${height}px` } : {}),
+        }}
       >
         {unavailable ? (
           <div className="sac-unavailable-box">
@@ -145,7 +148,12 @@ const AnalyticalTable = ({
                   return (
                     <th
                       key={col.key}
-                      style={{ textAlign: col.align || 'left', width: col.width }}
+                      style={{
+                        textAlign: col.align || 'left',
+                        width: col.width,
+                        minWidth: col.minWidth || (col.numeric ? '74px' : '110px'),
+                        whiteSpace: 'nowrap',
+                      }}
                       aria-sort={isSorted ? (sortDir === 'asc' ? 'ascending' : 'descending') : 'none'}
                     >
                       <button

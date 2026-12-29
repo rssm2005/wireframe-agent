@@ -30,6 +30,7 @@ export function evaluateComparison(
   metricName,
   actual,
   baseline,
+  { direction = null, isPercentMetric = false } = {},
 ) {
   if (actual === null || actual === undefined || baseline === null || baseline === undefined || !Number.isFinite(actual) || !Number.isFinite(baseline)) {
     return {
@@ -40,14 +41,14 @@ export function evaluateComparison(
       delta: null,
       relativePercentageVariance: null,
       percentagePointVariance: null,
-      varianceUnit: '%',
+      varianceUnit: isPercentMetric ? 'pp' : '%',
       calculationStatus: 'unavailable',
       numericalDirection: 'unavailable',
       directionalIndicator: 'none',
       comparisonStatus: 'unavailable',
     };
   }
-  if (baseline === 0) {
+  if (!isPercentMetric && baseline === 0) {
     return {
       status: 'unavailable',
       color: null,
@@ -65,13 +66,19 @@ export function evaluateComparison(
   }
 
   const absVar = Number((actual - baseline).toFixed(4));
-  const relPctVar = Number((((actual - baseline) / Math.abs(baseline)) * 100).toFixed(1));
-  const delta = relPctVar;
-  const sign = actual > baseline ? '+' : '';
-  const label = `${sign}${delta.toFixed(1)}%`;
+  const relPctVar = baseline !== 0 ? Number((((actual - baseline) / Math.abs(baseline)) * 100).toFixed(1)) : null;
+  const ppVar = isPercentMetric ? Number((actual - baseline).toFixed(1)) : null;
+  const delta = isPercentMetric ? ppVar : relPctVar;
+  const varianceUnit = isPercentMetric ? 'pp' : '%';
+  const sign = delta > 0 ? '+' : '';
+  const label = isPercentMetric ? `${sign}${ppVar.toFixed(1)} pp` : `${sign}${relPctVar.toFixed(1)}%`;
 
-  // Universal purely numerical comparison rule:
-  // CY > PY => GREEN, UP; CY < PY => RED, DOWN; CY = PY => NEUTRAL, RIGHT
+  // Separate numerical direction (up/down/flat) from business favorability (green/red/neutral)
+  const resolvedDir =
+    direction === 'higher_is_better' || direction === 'lower_is_better' || direction === 'neutral'
+      ? direction
+      : inferMetricDirection(metricName);
+
   let numericalDirection = 'unchanged';
   let directionalIndicator = 'flat';
   let status = 'neutral';
@@ -80,13 +87,29 @@ export function evaluateComparison(
   if (actual > baseline) {
     numericalDirection = 'increase';
     directionalIndicator = 'up';
-    status = 'favorable';
-    color = CMP_COLORS.favorable;
+    if (resolvedDir === 'lower_is_better') {
+      status = 'unfavorable';
+      color = CMP_COLORS.unfavorable;
+    } else if (resolvedDir === 'higher_is_better') {
+      status = 'favorable';
+      color = CMP_COLORS.favorable;
+    } else {
+      status = 'neutral';
+      color = CMP_COLORS.neutral;
+    }
   } else if (actual < baseline) {
     numericalDirection = 'decrease';
     directionalIndicator = 'down';
-    status = 'unfavorable';
-    color = CMP_COLORS.unfavorable;
+    if (resolvedDir === 'lower_is_better') {
+      status = 'favorable';
+      color = CMP_COLORS.favorable;
+    } else if (resolvedDir === 'higher_is_better') {
+      status = 'unfavorable';
+      color = CMP_COLORS.unfavorable;
+    } else {
+      status = 'neutral';
+      color = CMP_COLORS.neutral;
+    }
   }
 
   return {
@@ -96,8 +119,9 @@ export function evaluateComparison(
     hasComparison: true,
     delta,
     relativePercentageVariance: relPctVar,
-    percentagePointVariance: null,
-    varianceUnit: '%',
+    percentagePointVariance: ppVar,
+    varianceUnit,
+    businessDirection: resolvedDir,
     calculationStatus: 'valid',
     numericalDirection,
     directionalIndicator,
@@ -121,6 +145,8 @@ export function resolveKpiComparisonAndHistory({
   fmtFn = (v) => String(v),
   sem = null,
   classifiedModel = null,
+  direction = null,
+  isPercentMetric = false,
 }) {
   const safeRows = Array.isArray(rows) ? rows : [];
   const d = sem?.d || {};
@@ -191,13 +217,13 @@ export function resolveKpiComparisonAndHistory({
     }
     if (cyVal !== null && cyVal !== undefined && pyVal !== null && pyVal !== undefined) {
       cmpLabel = `PY ${fmtFn(pyVal)}`;
-      statusObj = toStatusObj(evaluateComparison(kpiName, cyVal, pyVal));
+      statusObj = toStatusObj(evaluateComparison(kpiName, cyVal, pyVal, { direction, isPercentMetric }));
     }
   } else if (hist.length >= 2) {
     const prevPeriod = hist[hist.length - 2];
     const lastPeriod = hist[hist.length - 1];
     cmpLabel = `Prior ${fmtFn(prevPeriod)}`;
-    statusObj = toStatusObj(evaluateComparison(kpiName, lastPeriod, prevPeriod));
+    statusObj = toStatusObj(evaluateComparison(kpiName, lastPeriod, prevPeriod, { direction, isPercentMetric }));
   }
 
   return { displayVal, cmpLabel, statusObj, hist };

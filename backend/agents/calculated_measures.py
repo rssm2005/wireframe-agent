@@ -72,7 +72,13 @@ class FormulaExecutionResult(BaseModel):
 
 def is_currency_field_metadata(field: ClassifiedField) -> bool:
     """Return True if metadata indicates a monetary/currency measure."""
-    if (field.semantic_type or "").lower() == "currency":
+    sem_l = (field.semantic_type or "").lower()
+    if sem_l in ("ratio", "percentage", "percent", "quantity", "duration", "count"):
+        return False
+    unit_u = (field.unit or "").strip().upper()
+    if unit_u in RATIO_UNITS:
+        return False
+    if sem_l == "currency":
         return True
     if field.currency_field:
         return True
@@ -81,7 +87,6 @@ def is_currency_field_metadata(field: ClassifiedField) -> bool:
         return True
     if anns.get("Semantics.amount.currencyCode"):
         return True
-    unit_u = (field.unit or "").strip().upper()
     if unit_u in {"EUR", "USD", "GBP", "INR", "JPY", "CHF", "AUD", "CAD"}:
         return True
     name_l = field.technical_name.lower()
@@ -465,9 +470,15 @@ class FormulaEngine:
                 if status == "valid":
                     status = "warning"
             elif unknown_curr_fields:
-                warnings.append(
-                    f"Currency reference is unknown for {', '.join(unknown_curr_fields)}; verify common currency before aggregation."
-                )
+                if is_pct and has_div:
+                    warnings.append(
+                        f"Percentage ratio uses monetary operand(s) ({', '.join(unknown_curr_fields)}) without verified currency metadata; "
+                        "confirm operands share a common currency before calculation."
+                    )
+                else:
+                    warnings.append(
+                        f"Currency reference is unknown for {', '.join(unknown_curr_fields)}; verify common currency before aggregation."
+                    )
                 if status == "valid":
                     status = "unverified"
             elif fixed_currencies:

@@ -162,3 +162,73 @@ def test_division_by_zero_is_protected():
     )
     assert res.value is None
     assert res.status == "division_by_zero"
+
+
+def test_percentage_and_non_currency_measures_skip_currency_validation():
+    from agents.calculated_measures import is_currency_field_metadata
+    from agents.classifier import ClassifiedField, ClassifiedRole
+
+    pct_field = ClassifiedField(
+        technical_name="ReturnRatePct",
+        label="Return Rate %",
+        data_type="decimal",
+        role=ClassifiedRole.MEASURE,
+        semantic_type="ratio",
+        unit="%",
+        currency_field="DisplayCurrency",  # even if erroneously tagged on CDS
+    )
+    qty_field = ClassifiedField(
+        technical_name="OrderQuantity",
+        label="Order Quantity",
+        data_type="decimal",
+        role=ClassifiedRole.MEASURE,
+        semantic_type="quantity",
+        unit="EA",
+    )
+    dur_field = ClassifiedField(
+        technical_name="DeliveryDays",
+        label="Delivery Days",
+        data_type="decimal",
+        role=ClassifiedRole.MEASURE,
+        semantic_type="duration",
+        unit="days",
+    )
+    assert is_currency_field_metadata(pct_field) is False
+    assert is_currency_field_metadata(qty_field) is False
+    assert is_currency_field_metadata(dur_field) is False
+
+
+def test_return_rate_percentage_with_shared_currency_calculates_correctly():
+    ddl = """
+    define view Z_RETURNS_TEST as select from I_SalesBase {
+      @Semantics.currencyCode: true
+      DisplayCurrency,
+      @Aggregation.default: #SUM
+      @Semantics.amount.currencyCode: 'DisplayCurrency'
+      ReturnAmountInEUR,
+      @Aggregation.default: #SUM
+      @Semantics.amount.currencyCode: 'DisplayCurrency'
+      NetAmountInEUR
+    }
+    """
+    model = _classify_from_ddl(ddl)
+    res_meta = resolve_kpi_formula(
+        "Return Rate Percentage",
+        "ReturnAmountInEUR",
+        model,
+        formula="(SUM(ReturnAmountInEUR) / SUM(NetAmountInEUR)) * 100",
+        format_hint="percent",
+        unit="%",
+    )
+    assert res_meta.verification_status in ("verified", "warning")
+    assert res_meta.currency_compatible is True
+    assert res_meta.output_unit == "%"
+
+    val = FormulaEngine.evaluate_formula(
+        [{"ReturnAmountInEUR": 50.0, "NetAmountInEUR": 1000.0}],
+        primary_measure="ReturnAmountInEUR",
+        aggregation="FORMULA",
+        formula="(SUM(ReturnAmountInEUR) / SUM(NetAmountInEUR)) * 100",
+    )
+    assert val.status == "ok"
+    assert round(val.value, 2) == 5.0
