@@ -86,6 +86,10 @@ def analyze(monkeypatch):
             llm_client.assert_no_business_records(system_prompt, user_prompt)
             prompts.append(system_prompt + user_prompt)
             kind = "kpis" if "KPI COUNT:" in user_prompt else "filters" if "allowed_control_types" in user_prompt else "charts"
+            if "Previously accepted KPIs" in user_prompt:
+                kind = "kpis"
+            if kind == "kpis" and "Previously accepted KPIs" in user_prompt and "more_kpis" in answers:
+                return json.dumps({"kpis": answers["more_kpis"]})
             source = "more_charts" if kind == "charts" and "Already selected (" in user_prompt and "more_charts" in answers else kind
             return json.dumps({**answers.get("profile", {}), kind: answers.get(source, [])})
 
@@ -221,6 +225,33 @@ def test_llm_is_asked_again_until_there_are_four_or_five_charts(analyze, first):
     assert analyze.kinds.count("charts") == 2
     assert 4 <= len(body["recommended_charts"]) <= 5
     assert all(c["selectionSource"] == "llm" for c in body["recommended_charts"])
+
+
+def _kpi(name, measure, aggregation="SUM", formula=None):
+    return {"kpi_id": name.lower().replace(" ", "_"), "kpi_name": name, "source_measure": measure, "source_measures": [measure],
+            "aggregation": aggregation, "formula": formula}
+
+
+def test_llm_is_asked_again_until_there_are_five_or_six_kpis(analyze):
+    first = [_kpi("Net Sales", "NetAmount"), _kpi("Total Cost", "CostAmount"), _kpi("Cost Again", "CostAmount")]
+    more = [
+        _kpi("Cost Ratio %", "CostAmount", "FORMULA", "SUM(CostAmount) / SUM(NetAmount) * 100"),
+        _kpi("Average Order Value", "NetAmount", "FORMULA", "SUM(NetAmount) / COUNT_DISTINCT(BillingDocument)"),
+        _kpi("Active Customers", "SoldToParty", "COUNT_DISTINCT"),
+    ]
+    body, prompts = analyze({**ONE_OF_EACH, "kpis": first, "more_kpis": more})
+    assert analyze.kinds.count("kpis") == 2
+    assert 5 <= len(body["scored_kpis"]) <= 6
+    assert {"Cost Ratio %", "Average Order Value"} <= {s["kpi"]["kpi_name"] for s in body["scored_kpis"]}
+    assert not any("in every record" in p for p in prompts)
+
+
+def test_five_kpis_are_enough(analyze):
+    kpis = [_kpi("Net Sales", "NetAmount"), _kpi("Total Cost", "CostAmount"), _kpi("Active Customers", "SoldToParty", "COUNT_DISTINCT"),
+            _kpi("Cost Ratio %", "CostAmount", "FORMULA", "SUM(CostAmount) / SUM(NetAmount) * 100"),
+            _kpi("Average Order Value", "NetAmount", "FORMULA", "SUM(NetAmount) / COUNT_DISTINCT(BillingDocument)")]
+    body, _ = analyze({**ONE_OF_EACH, "kpis": kpis})
+    assert analyze.kinds.count("kpis") == 1 and len(body["scored_kpis"]) == 5
 
 
 def test_technical_titles_are_replaced(analyze):

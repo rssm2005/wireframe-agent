@@ -2804,7 +2804,7 @@
   .sac-shell .sac-canvas.is-fit .sac-card-body.is-fill { flex: 1 1 0; min-height: 0; }
   .sac-shell .sac-canvas.is-fit .sac-kpi-grid { grid-template-columns: repeat(var(--kpi-cols, 6), minmax(0, 1fr)); }
 }
-@media (min-width: 1081px) and (max-width: 1340px) {
+@media (min-width: 1081px) and (max-width: 1240px) {
   .sac-shell .sac-canvas .sac-kpi-grid,
   .sac-shell .sac-canvas.is-fit .sac-kpi-grid { grid-template-columns: repeat(var(--kpi-cols-narrow, 3), minmax(0, 1fr)); }
 }

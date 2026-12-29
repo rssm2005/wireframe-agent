@@ -774,9 +774,10 @@ def prune_kpis_for_display(
     kpis: List[KpiRecommendation],
     rows: List[Dict[str, Any]],
     rejected_reasons: Optional[List[str]] = None,
+    keep_at_least: int = 2,
 ) -> List[KpiRecommendation]:
     """
-    Drop KPIs that add nothing to a customer dashboard, always keeping at least two:
+    Drop KPIs that add nothing to a customer dashboard, always keeping at least `keep_at_least`:
     - one that cannot be calculated from verified metadata (it would only read "Unavailable");
     - one with the same figure as an earlier KPI, such as Gross Sales when every record has
       gross = net (direct measures, compared record by record).
@@ -786,7 +787,7 @@ def prune_kpis_for_display(
         return bool(k.formula_resolution and k.formula_resolution.verification_status in ("unverified", "invalid"))
 
     usable = [k for k in kpis if not _blocked(k)]
-    if len(usable) >= 2:
+    if len(usable) >= keep_at_least:
         if rejected_reasons is not None:
             rejected_reasons.extend(
                 f"KPI '{k.kpi_name}' left out: {k.formula_resolution.rejection_reason or 'its calculation could not be verified'}"
@@ -802,7 +803,7 @@ def prune_kpis_for_display(
             values = tuple(str(r.get(k.source_measure)) for r in rows)
             key = (k.aggregation, values)
             still_available = len(kept) + len(kpis) - i - 1
-            if key in seen and len(set(values)) > 1 and still_available >= 2:
+            if key in seen and len(set(values)) > 1 and still_available >= keep_at_least:
                 if rejected_reasons is not None:
                     rejected_reasons.append(f"KPI '{k.kpi_name}': same values as '{seen[key]}' in every record.")
                 continue
@@ -820,6 +821,7 @@ def recommend_kpis(
     synthetic_sample: Optional[Dict[str, Any]] = None,
     ensure_minimum: bool = False,
     llm_decides_count: bool = False,
+    local_rows: Optional[List[Dict[str, Any]]] = None,
 ) -> KpiRecommendationResponse:
     """
     Global KPI Recommendation Orchestrator:
@@ -828,7 +830,8 @@ def recommend_kpis(
     Reuses `prepared_context` when supplied to avoid rebuilding metadata.
     `synthetic_sample` (see `build_synthetic_llm_sample`) is appended to the prompt.
     `llm_decides_count` lets the LLM choose any number from `target_min` to `target_max`; it is
-    then asked again only when fewer than `target_min` valid KPIs came back.
+    then asked again only when fewer than `target_min` KPIs came back that can be displayed.
+    `local_rows` are compared on this machine to find KPIs that show the same figure; they are never sent.
     `ensure_minimum` fills a short LLM answer up to `target_min` from metadata; those KPIs
     carry a validation note and are counted in `pipeline_diagnostics`.
     """
@@ -853,10 +856,19 @@ def recommend_kpis(
         if not d.is_hidden
     }
 
+    countable: List[str] = []
     if llm_decides_count:
+        # Only measures the dashboard can calculate are offered.
+        valid_measures = {n: m for n, m in valid_measures.items() if (m.calculation or {}).get("mode") != "NONE"}
+        countable = [
+            n for n, d in valid_dimensions.items()
+            if d.dimension_category not in (DimensionCategory.CURRENCY_UNIT, DimensionCategory.TIME)
+        ]
         count_rule = (
             f"YOU decide how many KPIs this model deserves: between {target_min} and {target_max}. Choose the number from the metadata: "
-            "one KPI per distinct business question, fewer when measures overlap (net and gross versions of the same amount count as one). "
+            "one KPI per distinct business question (net and gross versions of the same amount count as one). "
+            f"Never return fewer than {target_min}: with few measures, use ratios, averages per document, differences between two measures, "
+            "or the number of distinct customers, products or documents. "
             "Return them most important first and explain the number in \"count_rationale\"."
         )
         no_short_list = ""
@@ -957,7 +969,9 @@ Each object inside "kpis" MUST include:
         f"AUTHORITATIVE ALLOWED EXACT MEASURE NAMES ({len(eligible_measure_allowlist)}): "
         + json.dumps([m["technical_name"] for m in eligible_measure_allowlist]) + "\n"
         "STRICT GROUNDING: You MUST reference ONLY exact field names from the allowlist above. "
-        "NEVER invent standard SAP field names or aliases not present in this list.\n\n"
+        "NEVER invent standard SAP field names or aliases not present in this list.\n"
+        + (f"These dimensions may only be counted (source_measure = the field, aggregation COUNT_DISTINCT): {json.dumps(countable)}\n" if countable else "")
+        + "\n"
         "ELIGIBLE MEASURE DETAILS (NO DATA ROWS):\n"
         + json.dumps(eligible_measure_allowlist, indent=2) + "\n\n"
         "MODEL CONTEXT & DIMENSIONS (NO DATA ROWS):\n"
@@ -1073,6 +1087,11 @@ Each object inside "kpis" MUST include:
                 rec.kpi_name = build_business_kpi_title(m_obj, rec.aggregation, rec.kpi_name)
             accepted.append(rec)
             added_now += 1
+        if llm_decides_count and generation_source != "metadata_fallback":
+            # Leave out what the dashboard would not show before counting, so the LLM replaces it.
+            shown = prune_kpis_for_display(accepted, local_rows or [], rejected_reasons, keep_at_least=0)
+            added_now -= len(accepted) - len(shown)
+            accepted[:] = shown
         return added_now
 
     _ingest_candidates(raw_candidates, 0)
@@ -1102,20 +1121,24 @@ Each object inside "kpis" MUST include:
             if len(accepted) >= wanted:
                 continuation_stop_reason = "target_reached"
                 break
-            if not unused_measures and not unused_derived:
+            if not unused_measures and not unused_derived and not countable:
                 continuation_stop_reason = "no_unused_measures_or_formulas"
                 break
-            needed = wanted - len(accepted)
-            rej_hint = f"\nPreviously REJECTED KPIs & reasons (DO NOT repeat these field names or errors): {rejected_reasons[-6:]}" if rejected_reasons else ""
+            # One spare, so a single invalid suggestion does not leave the dashboard short.
+            needed = min(target_max, wanted + (1 if llm_decides_count else 0)) - len(accepted)
+            # What was found by comparing records stays on this machine.
+            told = [r for r in rejected_reasons if "in every record" not in r]
+            rej_hint = f"\nPreviously REJECTED KPIs & reasons (DO NOT repeat these field names or errors): {told[-6:]}" if told else ""
+            count_hint = f"\nDimensions that may be counted with COUNT_DISTINCT: {countable}" if countable else ""
             derived_hint = f"\nValid derived formula opportunities: {unused_derived[:6]}" if unused_derived else ""
             compact_followup = (
                 f"Model: {classified_model.model_id} ({classified_model.display_name}).\n"
                 f"Previously accepted KPIs ({len(accepted)}): {[r.kpi_name for r in accepted]} using {sorted(used_measures)}.\n"
                 f"Target: {wanted} distinct valid KPIs (minimum {target_min}). Need {needed} more.\n"
                 f"ALLOWED EXACT MEASURE NAMES: {sorted(valid_measures.keys())}.\n"
-                f"Unused valid measures: {unused_measures}.{derived_hint}{rej_hint}\n"
+                f"Unused valid measures: {unused_measures}.{derived_hint}{count_hint}{rej_hint}\n"
                 f"Valid dimensions: {sorted(valid_dimensions.keys())[:20]}.\n"
-                "STRICT GROUNDING: Reference ONLY exact field names from ALLOWED EXACT MEASURE NAMES above. "
+                "STRICT GROUNDING: Reference ONLY exact field names listed above. "
                 "Do NOT repeat accepted KPIs or invent nonexistent field names. "
                 'Return ONLY JSON: {"kpis": [ ... ]}.'
             )
