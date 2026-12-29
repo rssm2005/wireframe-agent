@@ -209,19 +209,12 @@ export function buildChartView({ split, dimension, aggregate, limit = 8, rank = 
   };
 }
 
-/**
- * How a KPI moved from the prior year to the current year: starts at the prior year figure, then swaps
- * in the current year month by month, and ends at the current year figure. Works for sums and ratios.
- */
-export function growthPath(split, evalFn) {
-  if (!split.prior.length || !split.current.length) return [];
+/** Monthly values of one measure in the current year, for the arrow inside a KPI card. */
+export function monthlyHistory(split, evalFn) {
   const field = split.fields?.monthField;
-  const month = (r) => monthOf(r?.[field]) ?? 0;
-  const months = field ? Array.from(new Set(split.current.map(month))).sort((a, b) => a - b) : [];
-  const steps = months.slice(0, -1).map((m) => evalFn([
-    ...split.current.filter((r) => month(r) <= m), ...split.prior.filter((r) => month(r) > m),
-  ]));
-  return [evalFn(split.prior), ...steps, evalFn(split.current)];
+  if (!field) return [];
+  const byMonth = bucketRows(split.current, (r) => monthOf(r?.[field]));
+  return [...byMonth.keys()].sort((a, b) => a - b).map((m) => evalFn(byMonth.get(m)));
 }
 
 /** Labels of the months that have current year data, e.g. "Jan - Nov". */

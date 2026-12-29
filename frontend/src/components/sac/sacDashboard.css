@@ -2793,11 +2793,12 @@
 /* KPI card: value and prior year, then the growth line with the percentage below it */
 .sac-kpi-body { display: flex; align-items: center; gap: calc(12px * var(--text-scale, 1)); min-width: 0; }
 .sac-kpi-figures { display: flex; flex-direction: column; gap: 3px; flex: 0 0 auto; }
-/* The growth line starts just after the value and ends in the card's right corner, percentage below the arrow. */
-.sac-shell .sac-kpi-growth.has-line { flex: 1 1 0; align-items: flex-end; }
-.sac-growth-line { width: 100%; height: calc(32px * var(--text-scale, 1)); }
-.sac-growth-line svg { display: block; }
-.sac-shell .sac-kpi-mid { height: calc(28px * var(--text-scale, 1)); }
+/* Small arrow in the card's right corner, percentage centred right below it. */
+.sac-shell .sac-kpi-growth.in-corner { flex: 0 0 auto; align-items: center; margin-left: auto; gap: calc(3px * var(--text-scale, 1)); }
+.sac-shell .sac-kpi-growth .sac-growth-arrow { display: block; width: calc(62px * var(--text-scale, 1)); height: calc(26px * var(--text-scale, 1)); }
+/* A unit such as "EA" must not make the value line taller than on other cards. */
+.sac-shell .sac-kpi-figures .sac-kpi-value { height: calc(28px * var(--text-scale, 1)); white-space: nowrap; }
+.sac-shell .sac-kpi-figures .sac-kpi-unit { line-height: 0; }
 .sac-kpi-growth { display: flex; flex-direction: column; align-items: center; gap: 2px; flex: 0 1 calc(84px * var(--text-scale, 1)); min-width: 58px; }
 .sac-shell .sac-kpi-card { justify-content: center; gap: 2px; }
 .sac-shell .sac-kpi-trend-svg { width: 100%; height: calc(34px * var(--text-scale, 1)); opacity: 1; }

@@ -22,7 +22,7 @@ import {
   filterRowsByLinkedSelections,
 } from '../../utils/linkedAnalysisManager';
 import {
-  MONTHS, buildChartView, buildKpiView, growth, monthOf, monthRangeLabel, growthPath, inPeriod, resolvePeriodFields, splitCurrentPrior, timeGrain, visibleDimensions,
+  MONTHS, buildChartView, buildKpiView, growth, monthOf, monthRangeLabel, monthlyHistory, inPeriod, resolvePeriodFields, splitCurrentPrior, timeGrain, visibleDimensions,
 } from '../../utils/dashboardViewModel';
 import { scaleOption } from '../../utils/chartScale';
 import { useDashboardScale } from '../../utils/dashboardScale';
@@ -1251,10 +1251,11 @@ const GeneratedDashboardsView = ({
       formatted: hasValue ? fmtKpiNum(value) : 'Unavailable',
       priorText: prior === null || prior === undefined ? 'No prior year data' : `PY ${fmtKpiNum(prior)}`,
       change,
-      // A change that rounds to zero is drawn level, so the line never contradicts "0.0%".
-      path: !hasValue || !change.label ? null
-        : Number.parseFloat(change.label) === 0 ? [value, value]
-          : growthPath(split, (set) => evalKpiValue(set, k, mObj)),
+      // A change that rounds to zero gets a level arrow, so it never contradicts "0.0%".
+      arrow: hasValue && change.label ? {
+        history: monthlyHistory(split, (set) => evalKpiValue(set, k, mObj)),
+        direction: Math.sign(Number.parseFloat(change.label)),
+      } : null,
     };
   };
 
@@ -1523,7 +1524,7 @@ const GeneratedDashboardsView = ({
               {activeDash.kpi_widgets?.length > 0 && (
                 <KPIGrid count={Math.min(7, activeDash.kpi_widgets.length)}>
                   {activeDash.kpi_widgets.map((kw) => {
-                    const { k, result: evalResult, value: displayVal, formatted, unit: kpiUnit, priorText, change, path, llmDir, intel, mObj } = buildKpiModel(kw);
+                    const { k, result: evalResult, value: displayVal, formatted, unit: kpiUnit, priorText, change, arrow, llmDir, intel, mObj } = buildKpiModel(kw);
                     const unavailableHint = evalResult.status === 'unverified'
                       ? evalResult.reason
                       : (evalResult.status === 'zero_denominator'
@@ -1538,7 +1539,7 @@ const GeneratedDashboardsView = ({
                         unit={kpiUnit === currency ? '' : kpiUnit}
                         comparison={priorText}
                         delta={change.label}
-                        growthPath={path}
+                        growthArrow={arrow}
                         tone={change.status === 'favorable' ? 'positive' : change.status === 'unfavorable' ? 'negative' : 'neutral'}
                         unavailable={displayVal === null}
                         unavailableHint={unavailableHint}
