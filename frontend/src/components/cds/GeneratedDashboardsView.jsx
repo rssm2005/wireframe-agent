@@ -68,31 +68,37 @@ const sampleRowsOf = (an) => {
     : (an?.exploratory_rows || []).filter((r) => r.__lineage === 'synthetic');
 };
 
+/** Added charts that saving has not already made part of the dashboard. */
+const notYetIn = (widgets = [], added = []) => added.filter((a) => !widgets.some((w) => w.widget_id === a.widget_id));
+
 const GeneratedDashboardsView = ({
   generatedDashboards = [],
   modelAnalyses = {},
   onBackToCompose,
   onUpdateDashboards = null,
+  onSaveDashboard = null, // (view) => void: `view` is what this component holds beside the dashboards
+  onOpenSaved = null,
+  initialView = {},
   apiBase = '',
 }) => {
-  const [activeIdx, setActiveIdx] = useState(0);
+  const [activeIdx, setActiveIdx] = useState(initialView.activeIdx || 0);
   const scale = useDashboardScale();
   const [isEditMode, setIsEditMode] = useState(false);
   const [showUnsavedModal, setShowUnsavedModal] = useState(false);
-  const [generatedAt] = useState(() => new Date());
+  const [generatedAt] = useState(() => (initialView.generatedAt ? new Date(initialView.generatedAt) : new Date()));
   const [exportError, setExportError] = useState('');
-  const [activeFilters, setActiveFilters] = useState({});
-  const [linkedSelections, setLinkedSelections] = useState({});
+  const [activeFilters, setActiveFilters] = useState(initialView.activeFilters || {});
+  const [linkedSelections, setLinkedSelections] = useState(initialView.linkedSelections || {});
   const [showBlueprint, setShowBlueprint] = useState(false);
   const [isExporting, setIsExporting] = useState(false);
   const [editingWidget, setEditingWidget] = useState(null); // { kw, scoredKpi }
-  const [localKpiOverrides, setLocalKpiOverrides] = useState({});
+  const [localKpiOverrides, setLocalKpiOverrides] = useState(initialView.edits?.localKpiOverrides || {});
   const [editingChart, setEditingChart] = useState(null); // { widget_id, draft }
-  const [localChartOverrides, setLocalChartOverrides] = useState({});
-  const [chartOrderByDash, setChartOrderByDash] = useState({});
-  const [chartSizesByDash, setChartSizesByDash] = useState({});
-  const [removedChartIdsByDash, setRemovedChartIdsByDash] = useState({});
-  const [addedChartsByDash, setAddedChartsByDash] = useState({});
+  const [localChartOverrides, setLocalChartOverrides] = useState(initialView.edits?.localChartOverrides || {});
+  const [chartOrderByDash, setChartOrderByDash] = useState(initialView.edits?.chartOrderByDash || {});
+  const [chartSizesByDash, setChartSizesByDash] = useState(initialView.edits?.chartSizesByDash || {});
+  const [removedChartIdsByDash, setRemovedChartIdsByDash] = useState(initialView.edits?.removedChartIdsByDash || {});
+  const [addedChartsByDash, setAddedChartsByDash] = useState(initialView.edits?.addedChartsByDash || {});
   const [savedSnapshot, setSavedSnapshot] = useState({
     localChartOverrides: {},
     localKpiOverrides: {},
@@ -101,8 +107,9 @@ const GeneratedDashboardsView = ({
     removedChartIdsByDash: {},
     addedChartsByDash: {},
     localFilterOverridesByDash: {},
+    ...initialView.edits,
   });
-  const [localFilterOverridesByDash, setLocalFilterOverridesByDash] = useState({});
+  const [localFilterOverridesByDash, setLocalFilterOverridesByDash] = useState(initialView.edits?.localFilterOverridesByDash || {});
   const [editingDashFilter, setEditingDashFilter] = useState(null);
 
   const addedModelIds = useMemo(() => Object.keys(modelAnalyses), [modelAnalyses]);
@@ -543,7 +550,7 @@ const GeneratedDashboardsView = ({
         prev.map((d) => {
           const dId = d.dashboard_id;
           const removed = new Set(removedChartIdsByDash[dId] || []);
-          const added = addedChartsByDash[dId] || [];
+          const added = notYetIn(d.chart_widgets, addedChartsByDash[dId]);
           const baseCharts = [...(d.chart_widgets || []).filter((cw) => !removed.has(cw.widget_id)), ...added];
           const order = chartOrderByDash[dId];
           const orderedCharts = order
@@ -579,6 +586,19 @@ const GeneratedDashboardsView = ({
     setEditingDashFilter(null);
     setShowUnsavedModal(false);
     setIsEditMode(false);
+  };
+
+  const handleSaveDashboard = () => {
+    if (isEditMode) handleSaveAndExit(); // edits still open belong to what is saved
+    onSaveDashboard({
+      activeIdx,
+      activeFilters,
+      linkedSelections,
+      generatedAt: generatedAt.toISOString(),
+      edits: {
+        localChartOverrides, localKpiOverrides, chartOrderByDash, chartSizesByDash, removedChartIdsByDash, addedChartsByDash, localFilterOverridesByDash,
+      },
+    });
   };
 
   const handleDiscardAndExit = () => {
@@ -696,7 +716,7 @@ const GeneratedDashboardsView = ({
     if (!activeDash) return [];
     const dId = activeDash.dashboard_id;
     const removed = new Set(removedChartIdsByDash[dId] || []);
-    const added = addedChartsByDash[dId] || [];
+    const added = notYetIn(activeDash.chart_widgets, addedChartsByDash[dId]);
     const combined = [...(activeDash.chart_widgets || []).filter((cw) => !removed.has(cw.widget_id)), ...added];
     const order = chartOrderByDash[dId];
     if (!order || !order.length) {
@@ -1362,6 +1382,8 @@ const GeneratedDashboardsView = ({
           isEditMode={isEditMode}
           onToggleEditMode={handleToggleEditMode}
           onBackToWorkflow={onBackToCompose}
+          onSave={onSaveDashboard && handleSaveDashboard}
+          onOpenSaved={onOpenSaved}
           onToggleBlueprint={() => setShowBlueprint(true)}
           showBlueprint={showBlueprint}
           onExportJson={handleExportBlueprint}

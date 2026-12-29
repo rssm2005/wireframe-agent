@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { ArrowLeft, Download, LayoutTemplate, Settings2, ChevronDown } from 'lucide-react';
+import { ArrowLeft, Download, FolderOpen, Save, LayoutTemplate, Settings2, ChevronDown } from 'lucide-react';
 
 const DashboardHeader = ({
   pageTitle = '',
@@ -9,6 +9,8 @@ const DashboardHeader = ({
   isEditMode = false,
   onToggleEditMode = null,
   onBackToWorkflow,
+  onSave = null,
+  onOpenSaved = null,
   onToggleBlueprint,
   showBlueprint = false,
   onExportJson,
@@ -62,6 +64,16 @@ const DashboardHeader = ({
               title="Return to AI Metadata & KPI Discovery Workflow"
             >
               <ArrowLeft size={12} /> <span>AI Steps</span>
+            </button>
+          )}
+          {onSave && (
+            <button type="button" className="sac-header-btn" onClick={onSave} title="Save this dashboard to open it again later">
+              <Save size={12} /> <span>Save</span>
+            </button>
+          )}
+          {onOpenSaved && (
+            <button type="button" className="sac-header-btn" onClick={onOpenSaved} title="Open a saved dashboard">
+              <FolderOpen size={12} /> <span>Open</span>
             </button>
           )}
           {onToggleBlueprint && (

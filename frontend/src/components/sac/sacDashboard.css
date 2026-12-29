@@ -2834,3 +2834,28 @@
   .sac-supporting-chart-row { grid-template-columns: minmax(0, 1fr); }
   .sac-header-subtitle { display: none; }
 }
+
+/* Save and reopen dashboards */
+.saved-dialog-backdrop { position: fixed; inset: 0; z-index: 1300; display: flex; align-items: center; justify-content: center; padding: 16px; background: rgba(15, 23, 42, 0.5); }
+.saved-dialog { width: 100%; max-width: 480px; max-height: 80vh; display: flex; flex-direction: column; overflow: hidden; background: #FFFFFF; border: 1px solid #DCE7F3; border-radius: 10px; box-shadow: 0 20px 44px rgba(15, 23, 42, 0.28); font-size: 0.84rem; color: #334155; }
+.saved-dialog-head { display: flex; align-items: center; justify-content: space-between; padding: 12px 18px; border-bottom: 1px solid #E2ECF5; background: #F8FBFF; }
+.saved-dialog-head h3 { margin: 0; font-size: 0.98rem; color: #163A5F; }
+.saved-dialog-body { padding: 16px 18px; overflow-y: auto; }
+.saved-dialog-body label { display: block; margin-bottom: 4px; font-weight: 600; }
+.saved-dialog-body input { width: 100%; box-sizing: border-box; }
+.saved-dialog-note { margin: 8px 0 0; font-size: 0.78rem; color: #64748B; }
+.saved-dialog-error { margin: 8px 0 0; font-size: 0.8rem; font-weight: 600; color: #B42335; }
+.saved-dialog-foot { display: flex; justify-content: flex-end; gap: 8px; padding: 12px 18px; border-top: 1px solid #E2ECF5; background: #F8FAFC; }
+.saved-dialog .btn-generate { width: auto; margin: 0; padding: 6px 14px; font-size: 0.82rem; }
+.saved-dialog-list { list-style: none; margin: 8px 0 0; padding: 0; }
+.saved-dialog-list li { display: flex; align-items: center; gap: 8px; padding: 10px 0; border-bottom: 1px solid #EDF2F7; }
+.saved-dialog-list li:last-child { border-bottom: 0; }
+.saved-dialog-item { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.saved-dialog-item strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #0F2747; }
+.saved-dialog-item span { font-size: 0.74rem; color: #64748B; }
+.saved-dialog-icon { display: inline-flex; padding: 6px; border: 0; border-radius: 6px; background: transparent; color: #64748B; cursor: pointer; }
+.saved-dialog-icon:hover { background: #EDF2F7; color: #0F2747; }
+.saved-open-row { display: flex; justify-content: flex-end; margin-bottom: 8px; }
+.saved-dialog .sac-topn-btn, .saved-open-row .sac-topn-btn { padding: 6px 12px; border: 1px solid #CBD5E1; border-radius: 6px; background: #FFFFFF; font-size: 0.8rem; font-weight: 600; color: #163A5F; cursor: pointer; }
+.saved-dialog .sac-topn-btn:hover, .saved-open-row .sac-topn-btn:hover { background: #F1F6FB; }
+.saved-dialog .sac-topn-btn.is-danger { color: #B42335; border-color: #FECACA; }

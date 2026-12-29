@@ -1,7 +1,7 @@
 import { useState, useEffect } from 'react';
 import axios from 'axios';
 import {
-  Database, Sparkles, LayoutDashboard, CheckCircle2, Loader2, AlertCircle,
+  Database, Sparkles, LayoutDashboard, CheckCircle2, Loader2, AlertCircle, FolderOpen,
 } from 'lucide-react';
 import MultiModelWorkspace from './MultiModelWorkspace';
 import ModelRecommendationsPanel from './ModelRecommendationsPanel';
@@ -10,6 +10,8 @@ import KPIEditorDrawer from './KPIEditorDrawer';
 import CustomKPIModal from './CustomKPIModal';
 import CustomChartModal from './CustomChartModal';
 import LLMBlueprintDashboard from './LLMBlueprintDashboard';
+import SavedDashboardsDialog from './SavedDashboardsDialog';
+import { fromSavedState, toSavedState } from '../../utils/savedDashboards';
 import '../sac/sacDashboard.css';
 
 const STEPS = [
@@ -41,6 +43,10 @@ const CDSWorkspace = ({ apiBase = '', onDashboardActiveChange }) => {
   const [acceptedFilterIdsByModel, setAcceptedFilterIdsByModel] = useState({});
   const [dashboards, setDashboards] = useState([]);
   const [generatedDashboards, setGeneratedDashboards] = useState([]);
+
+  const [savedDialog, setSavedDialog] = useState(null); // { mode: 'save' | 'open', view }
+  const [currentSaved, setCurrentSaved] = useState(null); // { id, name } of the dashboard on screen, once saved
+  const [reopened, setReopened] = useState({ key: 0, view: {} });
 
   const [editingKpiCtx, setEditingKpiCtx] = useState(null); // { modelId, scoredKpi }
   const [customKpiModelId, setCustomKpiModelId] = useState(null);
@@ -597,6 +603,8 @@ const CDSWorkspace = ({ apiBase = '', onDashboardActiveChange }) => {
       });
       setLlmBlueprint(null);
       setGeneratedDashboards(res.data?.dashboards || []);
+      setCurrentSaved(null);
+      setReopened((prev) => ({ key: prev.key + 1, view: {} }));
       markStep(3);
     } catch (err) {
       setError(err.response?.data?.detail || err.message);
@@ -604,6 +612,56 @@ const CDSWorkspace = ({ apiBase = '', onDashboardActiveChange }) => {
       setIsGenerating(false);
     }
   };
+
+  const savedUrl = `${apiBase}/api/v1/saved-dashboards`;
+
+  const handleSaveDashboard = async (name, id) => {
+    const state = toSavedState({
+      dashboards: generatedDashboards,
+      modelAnalyses,
+      selectedModelIds,
+      acceptedKpis: acceptedKpiIdsByModel,
+      acceptedCharts: acceptedChartIdsByModel,
+      acceptedFilters: acceptedFilterIdsByModel,
+      view: savedDialog.view,
+    });
+    const res = await axios.post(savedUrl, { name, id: id || null, state });
+    setCurrentSaved({ id: res.data.id, name: res.data.name });
+    setSavedDialog(null);
+  };
+
+  const handleOpenSaved = async (id) => {
+    const res = await axios.get(`${savedUrl}/${id}`);
+    const saved = fromSavedState(res.data.state);
+    setModelAnalyses(saved.modelAnalyses);
+    setSelectedModelIds(saved.selectedModelIds);
+    setAcceptedKpiIdsByModel(saved.acceptedKpis);
+    setAcceptedChartIdsByModel(saved.acceptedCharts);
+    setAcceptedFilterIdsByModel(saved.acceptedFilters);
+    setRelationships([]);
+    setAcceptedRelIds(new Set());
+    setGeneratedDashboards(saved.dashboards);
+    setLlmBlueprint(null);
+    setError(null);
+    setCurrentSaved({ id: res.data.id, name: res.data.name });
+    setReopened((prev) => ({ key: prev.key + 1, view: saved.view }));
+    setSavedDialog(null);
+    markStep(3);
+  };
+
+  const savedDashboardsDialog = savedDialog && (
+    <SavedDashboardsDialog
+      mode={savedDialog.mode}
+      apiBase={apiBase}
+      suggestedName={generatedDashboards[0]?.name || ''}
+      current={currentSaved}
+      replacesDashboard={generatedDashboards.length > 0}
+      onSave={handleSaveDashboard}
+      onOpen={handleOpenSaved}
+      onDeleted={(id) => setCurrentSaved((prev) => (prev?.id === id ? null : prev))}
+      onClose={() => setSavedDialog(null)}
+    />
+  );
 
   const handleRunLlmDesigner = async () => {
     if (selectedModelIds.length === 0) return;
@@ -644,19 +702,32 @@ const CDSWorkspace = ({ apiBase = '', onDashboardActiveChange }) => {
 
   if (activeStep === 3 && generatedDashboards.length > 0) {
     return (
-      <GeneratedDashboardsView
-        generatedDashboards={generatedDashboards}
-        modelAnalyses={modelAnalyses}
-        onBackToCompose={() => setActiveStep(2)}
-        onUpdateDashboards={setGeneratedDashboards}
-        apiBase={apiBase}
-      />
+      <>
+        <GeneratedDashboardsView
+          key={reopened.key}
+          generatedDashboards={generatedDashboards}
+          modelAnalyses={modelAnalyses}
+          onBackToCompose={() => setActiveStep(2)}
+          onUpdateDashboards={setGeneratedDashboards}
+          onSaveDashboard={(view) => setSavedDialog({ mode: 'save', view })}
+          onOpenSaved={() => setSavedDialog({ mode: 'open' })}
+          initialView={reopened.view}
+          apiBase={apiBase}
+        />
+        {savedDashboardsDialog}
+      </>
     );
   }
 
   return (
     <div style={{ display: 'flex', flex: 1, overflow: 'hidden' }}>
       <div className="dashboard-pane" style={{ padding: '1.25rem 1.75rem' }}>
+        <div className="saved-open-row">
+          <button type="button" className="sac-topn-btn" onClick={() => setSavedDialog({ mode: 'open' })}>
+            <FolderOpen size={13} style={{ verticalAlign: '-2px', marginRight: 5 }} />Open Saved Dashboard
+          </button>
+        </div>
+        {savedDashboardsDialog}
         <div className="demo-stepper">
           {STEPS.map((s, idx) => {
             const Icon = s.icon;

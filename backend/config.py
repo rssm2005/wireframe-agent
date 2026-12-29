@@ -84,5 +84,6 @@ ALLOWED_ORIGINS = [
     ).split(",")
     if origin.strip()
 ]
+SAVED_DASHBOARDS_DIR = os.getenv("SAVED_DASHBOARDS_DIR", "").strip() or str(_project_root / "saved_dashboards")
 API_AUTH_TOKEN = os.getenv("API_AUTH_TOKEN", "").strip()
 LLM_SEND_SAMPLE_ROWS = False  # Hard-disabled: actual SAP rows are never sent to external LLMs.

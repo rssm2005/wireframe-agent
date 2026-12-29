@@ -31,3 +31,6 @@ dist/
 # OS
 .DS_Store
 Thumbs.db
+
+# Dashboards saved in the app
+saved_dashboards/

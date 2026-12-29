@@ -120,6 +120,8 @@ async def api_auth_middleware(request: Request, call_next):
 
 from pipeline.routes import router as blueprint_router
 app.include_router(blueprint_router)
+from pipeline.saved_dashboards import router as saved_dashboards_router
+app.include_router(saved_dashboards_router)
 
 
 @app.get("/health")
