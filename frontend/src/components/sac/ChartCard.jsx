@@ -68,8 +68,13 @@ const ChartCard = ({
           <h3 className="sac-card-title" title={title}>{title}</h3>
           {subtitle && <p className="sac-card-subtitle" title={subtitle}>{subtitle}</p>}
         </div>
-        {headerExtra && <div className="sac-card-header-right">{headerExtra}</div>}
-        {/* Second line on every card, so all plots start at the same height. */}
+        {(headerExtra || (legend?.length > 0 && unitNote)) && (
+          <div className="sac-card-header-right">
+            {legend?.length > 0 && unitNote && <span className="sac-card-unit-note">{unitNote}</span>}
+            {headerExtra}
+          </div>
+        )}
+        {/* Centred above the plot on every card, so all plots start at the same height. */}
         <div className="sac-card-meta">
           {legend?.length > 0 && (
             <ul className="sac-card-legend" aria-label="Legend">
@@ -78,7 +83,7 @@ const ChartCard = ({
               ))}
             </ul>
           )}
-          {unitNote && <span className="sac-card-unit-note">{unitNote}</span>}
+          {!legend?.length && unitNote && <span className="sac-card-unit-note">{unitNote}</span>}
         </div>
       </div>
 

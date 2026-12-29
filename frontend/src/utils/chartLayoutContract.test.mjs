@@ -2,6 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { buildRankedComparison, stableColors } from '../components/sac/comparisonChartOptions.js';
 import { scaleFor, scaleOption } from './chartScale.js';
+import { growthLineGeometry, pickPoints } from './growthLine.js';
+import { growthPath, splitCurrentPrior } from './dashboardViewModel.js';
 import { groupAnalyticalChartsByStoryLayer, supportingColumns } from './chartLayoutContract.js';
 
 test('Explicit story_layer grouping handles unexpected Gemini order accurately', () => {
@@ -78,4 +80,24 @@ test('Chart content grows with the window and is never shrunk', () => {
   assert.deepEqual(scaleFor(2800, 1400), { mark: 2, text: 1.5 });
   const big = scaleOption({ grid: { left: 100 }, title: { left: 'center' }, series: [{ barWidth: 10, data: [10], label: { fontSize: 10 } }] }, { mark: 2, text: 1.5 });
   assert.deepEqual(big, { grid: { left: 150 }, title: { left: 'center' }, series: [{ barWidth: 20, data: [10], label: { fontSize: 15 } }] });
+});
+
+test('Growth line runs from last year to this year and its arrow agrees with the growth', () => {
+  const row = (d, v) => ({ Date: d, v });
+  const fields = { yearField: 'Date', monthField: 'Date' };
+  const rows = [row('20240110', 10), row('20240210', 20), row('20240310', 30), row('20250110', 20), row('20250210', 25), row('20250310', 28)];
+  const sum = (set) => set.reduce((a, r) => a + r.v, 0);
+  const path = growthPath({ ...splitCurrentPrior(rows, fields), fields }, sum);
+  assert.deepEqual(path, [60, 70, 75, 73]);
+  // The last month fell, but the year grew: the arrow must rise.
+  assert.deepEqual(pickPoints(path).map((p) => p.value), [60, 70, 73]);
+  assert.equal(growthLineGeometry(path, 120, 32).rising, true);
+  assert.equal(growthLineGeometry([5, 9, 4], 120, 32).rising, false);
+  assert.equal(growthLineGeometry([5], 120, 32), null);
+});
+
+test('Picking the prior year compares it with the earlier year', () => {
+  const rows = [{ Date: '20250110', __period: 'CY' }, { Date: '20240110', __period: 'PY' }, { Date: '20230110', __period: 'PPY' }];
+  const s = splitCurrentPrior(rows, { yearField: 'Date', monthField: 'Date' }, ['2024']);
+  assert.deepEqual([s.cyLabel, s.pyLabel, s.current.length, s.prior.length], ['CY 2024', 'PY 2023', 1, 1]);
 });

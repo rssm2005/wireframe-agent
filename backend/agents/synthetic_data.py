@@ -166,6 +166,16 @@ def field_time_granularity(field: ClassifiedField, sample: Any = None) -> Option
     return None
 
 
+def _one_year_back(value: Any) -> Any:
+    """20250315 -> 20240315, 2025-03 -> 2024-03, 03.2025 -> 03.2024; values without a year stay as they are."""
+    text = str(value if value is not None else "")
+    m = re.match(r"((?:19|20)\d{2})(?=\D|$|\d{1,4}$)", text) or re.search(r"(?<=\D)((?:19|20)\d{2})$", text)
+    if not m:
+        return value
+    shifted = f"{text[:m.start(1)]}{int(m.group(1)) - 1}{text[m.end(1):]}"
+    return int(shifted) if isinstance(value, int) else shifted
+
+
 # --------------------------------------------------------------------------- generator
 class SyntheticBusinessDataGenerator:
     """Creates coherent Current Year / Prior Year synthetic records from actual records."""
@@ -265,6 +275,35 @@ class SyntheticBusinessDataGenerator:
         self._number_documents(out, dims, time_fields, samples)
         field_order = [f.technical_name for f in fields] + ["__lineage", "__period"]
         return [{k: r[k] for k in field_order if k in r} for r in out]
+
+    def earlier_year(self, synthetic_rows: List[Dict[str, Any]], classified_model: ClassifiedModel, seed: int = 42) -> List[Dict[str, Any]]:
+        """
+        One more year before the prior year, so growth can still be shown when a reader picks the
+        prior year. Comparison figures only: tagged `__period="PPY"` and kept apart from the records.
+        """
+        rows = [r for r in synthetic_rows if r.get("__period") == "PY"]
+        if not rows:
+            return []
+        rng = random.Random(seed + 2000)
+        fields = [f for f in classified_model.fields if not f.is_hidden]
+        values = _MeasureModel([f for f in fields if f.role == ClassifiedRole.MEASURE], rows, rng)
+        dims = [f for f in fields if f.role != ClassifiedRole.MEASURE]
+        times = [f.technical_name for f in dims if field_time_granularity(f, rows[0].get(f.technical_name))]
+        base = rng.choice([-1, 1, 1]) * rng.uniform(0.03, 0.07)
+        shift: Dict[str, float] = {}
+        out = []
+        for i, row in enumerate(rows):
+            # The same customers or products move together, some up and some down.
+            key = str(next((row[f.technical_name] for f in dims if f.dimension_category == DimensionCategory.PARTNER and row.get(f.technical_name)), i))
+            growth = 1.0 + base + shift.setdefault(key, rng.uniform(-0.09, 0.09)) + rng.uniform(-0.03, 0.03)
+            # `pair` pulls outliers towards the typical value; undo that to keep this row's size.
+            keep = (values._main_value(row) / values.main_typical) ** 0.55 if values.main_typical else 1.0
+            _, earlier = values.pair(row, keep, growth)
+            new = {**row, **earlier, "__period": "PPY"}
+            for name in times:
+                new[name] = _one_year_back(row.get(name))
+            out.append(new)
+        return out
 
     # ------------------------------------------------------------------ time window
     @staticmethod

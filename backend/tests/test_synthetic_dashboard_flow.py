@@ -281,3 +281,24 @@ def test_generated_names_are_readable(label):
     from agents.synthetic_data import SyntheticBusinessDataGenerator
     field = SimpleNamespace(label=label, technical_name="SalesOrganizationName")
     assert SyntheticBusinessDataGenerator._variant("Domestic Sales Germany", field, 1).lower() == "sales organization 2"
+
+
+def test_earlier_year_gives_the_prior_year_something_to_compare_with(rows, model):
+    before = [dict(r) for r in rows]
+    earlier = SyntheticBusinessDataGenerator().earlier_year(rows, model)
+    prior = [r for r in rows if r["__period"] == "PY"]
+    assert rows == before and len(earlier) == len(prior)
+    assert all(r["__period"] == "PPY" and r["__lineage"] == "synthetic" for r in earlier)
+    date_field = next(k for k in prior[0] if "Date" in k and prior[0][k])
+    assert int(str(earlier[0][date_field])[:4]) == int(str(prior[0][date_field])[:4]) - 1
+    total = lambda rs: sum(float(r["NetAmount"]) for r in rs)
+    assert 0.01 < abs(total(prior) / total(earlier) - 1) < 0.2
+
+
+@pytest.mark.parametrize("value,expected", [
+    ("20250315", "20240315"), ("2025-03-15", "2024-03-15"), ("202503", "202403"), ("2025", "2024"),
+    ("03.2025", "03.2024"), (2025, 2024), ("03", "03"), ("", ""), (None, None),
+])
+def test_one_year_back(value, expected):
+    from agents.synthetic_data import _one_year_back
+    assert _one_year_back(value) == expected

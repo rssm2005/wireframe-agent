@@ -1,4 +1,5 @@
 import KPITrendIndicator from './KPITrendIndicator';
+import GrowthLine from './GrowthLine';
 import { Pencil } from 'lucide-react';
 import { KPI_COLORS } from '../../utils/kpiSemantics.js';
 
@@ -57,6 +58,7 @@ const KPICard = ({
   tone = 'neutral',           // Legacy fallback: 'positive' | 'negative' | 'neutral' | 'unavailable'
   historicalValues = null,    // Preferred: real chronological historical observations
   trendData = null,           // Alias for historicalValues
+  growthPath = null,          // Values from last year's figure to this year's; draws the growth line
   trendDirection = null,      // Explicit direction override if separate from line OLS
   tooltip = '',
   unavailable = false,
@@ -122,7 +124,10 @@ const KPICard = ({
         </span>
       </div>
       {!isUnavailable && (varianceText || series?.length >= 2) && (
-      <div className="sac-kpi-growth">
+      <div className={`sac-kpi-growth ${growthPath ? 'has-line' : ''}`}>
+        {growthPath?.length >= 2 && (
+          <GrowthLine values={growthPath} color={resolved.color} label={`From last year to this year: ${varianceText}`} />
+        )}
         {Array.isArray(series) && series.length >= 2 && (
           <KPITrendIndicator
             historicalValues={series}

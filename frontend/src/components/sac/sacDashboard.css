@@ -2788,17 +2788,21 @@
 /* Card header: title line, then one line with legend and note */
 .sac-shell .sac-card-header { gap: 2px 8px; margin-bottom: 8px; }
 .sac-card-titles { flex: 1 1 0; }
-.sac-card-meta { flex: 1 0 100%; display: flex; align-items: center; justify-content: space-between; gap: 10px; height: calc(16px * var(--text-scale, 1)); }
+.sac-card-meta { flex: 1 0 100%; display: flex; align-items: center; justify-content: center; gap: 10px; height: calc(16px * var(--text-scale, 1)); }
 .sac-card-legend { gap: 14px; }
 
 /* KPI card: value and prior year, then the growth line with the percentage below it */
-.sac-kpi-body { display: flex; align-items: center; gap: calc(22px * var(--text-scale, 1)); min-width: 0; }
-.sac-kpi-figures { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+.sac-kpi-body { display: flex; align-items: center; gap: calc(12px * var(--text-scale, 1)); min-width: 0; }
+.sac-kpi-figures { display: flex; flex-direction: column; gap: 3px; flex: 0 0 auto; }
+/* The growth line starts just after the value and ends in the card's right corner, percentage below the arrow. */
+.sac-shell .sac-kpi-growth.has-line { flex: 1 1 0; align-items: flex-end; }
+.sac-growth-line { width: 100%; height: calc(32px * var(--text-scale, 1)); }
+.sac-growth-line svg { display: block; }
+.sac-shell .sac-kpi-mid { height: calc(28px * var(--text-scale, 1)); }
 .sac-kpi-growth { display: flex; flex-direction: column; align-items: center; gap: 2px; flex: 0 1 calc(84px * var(--text-scale, 1)); min-width: 58px; }
 .sac-shell .sac-kpi-card { justify-content: center; gap: 2px; }
 .sac-shell .sac-kpi-trend-svg { width: 100%; height: calc(34px * var(--text-scale, 1)); opacity: 1; }
 .sac-shell .sac-kpi-delta { line-height: calc(17px * var(--text-scale, 1)); padding: 0 8px; }
-@media (max-width: 1400px) { .sac-kpi-body { gap: 14px; } }
 
 /* Header: logo with the same gap above, below and to its left, then the dashboard name */
 .sac-shell .sac-header { height: 58px; min-height: 58px; padding-left: 8px; }

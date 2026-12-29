@@ -22,7 +22,7 @@ import {
   filterRowsByLinkedSelections,
 } from '../../utils/linkedAnalysisManager';
 import {
-  MONTHS, buildChartView, buildKpiView, growth, monthOf, monthRangeLabel, monthlyHistory, resolvePeriodFields, splitCurrentPrior, timeGrain, visibleDimensions,
+  MONTHS, buildChartView, buildKpiView, growth, monthOf, monthRangeLabel, growthPath, resolvePeriodFields, splitCurrentPrior, timeGrain, visibleDimensions,
 } from '../../utils/dashboardViewModel';
 import { scaleOption } from '../../utils/chartScale';
 import { useDashboardScale } from '../../utils/dashboardScale';
@@ -286,7 +286,9 @@ const GeneratedDashboardsView = ({
   /** Filtered rows of one model, split into current and prior year. */
   const splitForModel = (modelId) => {
     const an = getAnalysisForModel(modelId);
-    const base = sampleRowsOf(an, lineageMode);
+    const sample = sampleRowsOf(an, lineageMode);
+    // Picking the prior year needs one more year to compare with; it exists for the synthetic data only.
+    const base = pickedYears.length && lineageMode !== 'actual' ? [...sample, ...(an?.synthetic_baseline_rows || [])] : sample;
     const linked = Object.fromEntries(Object.entries(linkedSelections).filter(([f]) => timeGrain(f) !== 'year'));
     const rows = filterRowsByLinkedSelections(applyAcceptedFiltersToRows(base, modelId), linked);
     const fields = resolvePeriodFields(an?.classified_model, base);
@@ -1242,7 +1244,10 @@ const GeneratedDashboardsView = ({
       formatted: hasValue ? fmtKpiNum(value) : 'Unavailable',
       priorText: prior === null || prior === undefined ? 'No prior year data' : `PY ${fmtKpiNum(prior)}`,
       change,
-      history: hasValue ? monthlyHistory(split, (set) => evalKpiValue(set, k, mObj)) : [],
+      // A change that rounds to zero is drawn level, so the line never contradicts "0.0%".
+      path: !hasValue || !change.label ? null
+        : Number.parseFloat(change.label) === 0 ? [value, value]
+          : growthPath(split, (set) => evalKpiValue(set, k, mObj)),
     };
   };
 
@@ -1509,7 +1514,7 @@ const GeneratedDashboardsView = ({
               {activeDash.kpi_widgets?.length > 0 && (
                 <KPIGrid count={Math.min(7, activeDash.kpi_widgets.length)}>
                   {activeDash.kpi_widgets.map((kw) => {
-                    const { k, result: evalResult, value: displayVal, formatted, unit: kpiUnit, priorText, change, history, llmDir, intel, mObj } = buildKpiModel(kw);
+                    const { k, result: evalResult, value: displayVal, formatted, unit: kpiUnit, priorText, change, path, llmDir, intel, mObj } = buildKpiModel(kw);
                     const unavailableHint = evalResult.status === 'unverified'
                       ? evalResult.reason
                       : (evalResult.status === 'zero_denominator'
@@ -1524,8 +1529,7 @@ const GeneratedDashboardsView = ({
                         unit={kpiUnit === currency ? '' : kpiUnit}
                         comparison={priorText}
                         delta={change.label}
-                        historicalValues={history}
-                        trendDirection={change.pct > 0 ? 'increasing' : change.pct < 0 ? 'decreasing' : change.pct === 0 ? 'flat' : null}
+                        growthPath={path}
                         tone={change.status === 'favorable' ? 'positive' : change.status === 'unfavorable' ? 'negative' : 'neutral'}
                         unavailable={displayVal === null}
                         unavailableHint={unavailableHint}

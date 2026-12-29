@@ -36,7 +36,6 @@ const AcceptedFilterBar = ({
   apiBase = '',
   defaultText = () => 'All',
   optionText = (_flt, value) => String(value),
-  badge = null,
 }) => {
   const [openFilterId, setOpenFilterId] = useState(null);
   const [searchTerms, setSearchTerms] = useState({});
@@ -67,7 +66,7 @@ const AcceptedFilterBar = ({
   const visibleDefs = isEditMode ? filterDefs : filterDefs.filter((f) => f.enabled !== false);
   const activeEntries = visibleDefs
     .filter((f) => isFilterActive(activeFilters[f.id]))
-    .map((f) => ({ id: f.id, flt: f, label: f.displayLabel || f.label, val: activeFilters[f.id] }));
+    .map((f) => ({ id: f.id, flt: f, label: shortLabel(f), val: activeFilters[f.id] }));
 
   const handleRemoteSearch = async (flt, query) => {
     setSearchTerms((p) => ({ ...p, [flt.id]: query }));
