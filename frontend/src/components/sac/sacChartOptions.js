@@ -1,4 +1,5 @@
-import { SAC_THEME, fmtCompactCurrency } from '../../utils/sacDashboardMapper';
+import { SAC_THEME, fmtCompactCurrency } from '../../utils/sacDashboardMapper.js';
+import { formatSapPeriodLabel } from '../../utils/semanticLabels.js';
 
 const FONT_FAMILY = "'Inter', 'IBM Plex Sans', system-ui, -apple-system, sans-serif";
 
@@ -20,6 +21,51 @@ const BASE_TOOLTIP = {
   extraCssText: 'border-left: 3px solid #1769C2; box-shadow: 0 8px 24px rgba(11,37,69,0.16); border-radius: 4px;',
 };
 
+const wrapLabel = (raw, maxLineLen = 14) => {
+  const s = String(raw ?? '').trim();
+  if (s.length <= maxLineLen) return s;
+  const words = s.split(/\s+/);
+  if (words.length === 1) return s.length > 20 ? `${s.slice(0, 19)}…` : s;
+  const lines = [];
+  let cur = '';
+  for (const w of words) {
+    if (!cur) cur = w;
+    else if ((cur + ' ' + w).length <= maxLineLen) cur += ' ' + w;
+    else {
+      lines.push(cur);
+      cur = w;
+    }
+  }
+  if (cur) lines.push(cur);
+  if (lines.length > 2) {
+    return `${lines[0]}\n${lines[1].slice(0, maxLineLen - 1)}…`;
+  }
+  return lines.join('\n');
+};
+
+const buildCategoryXAxis = (categories = [], { boundaryGap = true } = {}) => {
+  const count = categories.length;
+  const maxLen = Math.max(0, ...categories.map((c) => String(c ?? '').length));
+  const needsRotate = count > 8 && maxLen > 8;
+  return {
+    type: 'category',
+    data: categories,
+    boundaryGap,
+    ...BASE_AXIS,
+    splitLine: { show: false },
+    axisLabel: {
+      ...BASE_AXIS.axisLabel,
+      color: '#334155',
+      fontSize: 10.5,
+      interval: count <= 16 ? 0 : 'auto',
+      hideOverlap: count > 16,
+      rotate: needsRotate ? 25 : 0,
+      lineHeight: 13,
+      formatter: (v) => wrapLabel(v, count <= 5 ? 18 : 13),
+    },
+  };
+};
+
 const _MONTH_SHORT_FMT = new Intl.DateTimeFormat('en-US', { month: 'short' });
 
 /**
@@ -27,34 +73,7 @@ const _MONTH_SHORT_FMT = new Intl.DateTimeFormat('en-US', { month: 'short' });
  * (`01` -> `Jan`, `2025-01` -> `Jan 2025`) while NEVER altering non-time categorical labels.
  * Underlying raw values should be preserved for chronological sorting and Linked Analysis.
  */
-export const formatMonthAxisLabel = (raw, dimName = '') => {
-  if (raw === null || raw === undefined) return '';
-  const s = String(raw).trim();
-  const dLow = String(dimName || '').toLowerCase();
-  const isMonthDim = dLow.includes('month') || dLow.includes('period');
-
-  // Multi-year YYYY-MM format (e.g., "2025-01", "2026-12")
-  const ymMatch = /^(\d{4})-(0?[1-9]|1[0-2])$/.exec(s);
-  if (ymMatch) {
-    const dt = new Date(Number(ymMatch[1]), Number(ymMatch[2]) - 1, 1);
-    return `${_MONTH_SHORT_FMT.format(dt)} ${ymMatch[1]}`;
-  }
-
-  // Standalone numeric month ("1".."12" or "01".."12") ONLY when dimension represents a month
-  if (isMonthDim && /^(0?[1-9]|1[0-2])$/.test(s)) {
-    const dt = new Date(2026, Number(s) - 1, 1);
-    return _MONTH_SHORT_FMT.format(dt);
-  }
-
-  // ISO date string when dimension represents a month/date
-  if ((isMonthDim || dLow.includes('date')) && /^\d{4}-(0[1-9]|1[0-2])-\d{2}/.test(s)) {
-    const [y, m] = s.split('-');
-    const dt = new Date(Number(y), Number(m) - 1, 1);
-    return `${_MONTH_SHORT_FMT.format(dt)} ${y}`;
-  }
-
-  return s;
-};
+export const formatMonthAxisLabel = (raw, dimName = '') => formatSapPeriodLabel(raw, dimName);
 
 export const buildColumnOption = (
   categories,
@@ -148,8 +167,8 @@ export const buildColumnOption = (
           textStyle: { fontSize: 10, color: '#243447', fontFamily: FONT_FAMILY },
         }
       : undefined,
-    grid: { left: 48, right: avgVal !== null ? 54 : 14, top: showLegend ? 30 : 18, bottom: 26 },
-    xAxis: { type: 'category', data: categories, ...BASE_AXIS, splitLine: { show: false } },
+    grid: { left: 10, right: avgVal !== null ? 54 : 14, top: showLegend ? 30 : 18, bottom: 8, containLabel: true },
+    xAxis: buildCategoryXAxis(categories),
     yAxis: {
       type: 'value',
       ...BASE_AXIS,
@@ -171,8 +190,8 @@ export const buildLineOption = (categories, seriesList, { currency = 'USD', isPe
   legend: seriesList.length > 1
     ? { top: 0, right: 6, itemWidth: 12, itemHeight: 3, textStyle: { fontSize: 10, color: '#475569', fontFamily: FONT_FAMILY } }
     : undefined,
-  grid: { left: 50, right: 16, top: seriesList.length > 1 ? 26 : 16, bottom: 26 },
-  xAxis: { type: 'category', data: categories, boundaryGap: false, ...BASE_AXIS, splitLine: { show: false } },
+  grid: { left: 10, right: 16, top: seriesList.length > 1 ? 26 : 16, bottom: 8, containLabel: true },
+  xAxis: buildCategoryXAxis(categories, { boundaryGap: false }),
   yAxis: {
     type: 'value',
     ...BASE_AXIS,
@@ -194,67 +213,169 @@ export const buildLineOption = (categories, seriesList, { currency = 'USD', isPe
   })),
 });
 
+export const resolveMeasureFormatSpec = (fieldName, fieldMeta = {}, chart = {}, defaultCurrency = 'USD') => {
+  const semType = String(fieldMeta?.semantic_type || '').toLowerCase();
+  const unitRaw = String(
+    fieldMeta?.unit ||
+      fieldMeta?.unit_code ||
+      fieldMeta?.annotations?.['Semantics.unitOfMeasure'] ||
+      ''
+  ).trim();
+  const currencyRef = String(fieldMeta?.currency || '').trim();
+  const resolvedCurrency = currencyRef || defaultCurrency || 'USD';
+  const name = String(fieldName || '');
+  const formatHint = String(chart?.format_hint || '').toLowerCase();
+
+  // Explicit currency annotation / semantic type takes priority for monetary amounts
+  if (semType === 'currency' || semType === 'amount' || Boolean(fieldMeta?.currency_field)) {
+    return { kind: 'currency', currency: resolvedCurrency, unit: '' };
+  }
+
+  // Percentage / ratio metrics
+  if (
+    semType === 'ratio' ||
+    semType === 'percentage' ||
+    semType === 'percent' ||
+    formatHint === 'percent' ||
+    unitRaw === '%' ||
+    /(?:^|_|-)?(pct|percent|percentage|ratio|rate)$/i.test(name) ||
+    /pct|percent|ratio|rate/i.test(name)
+  ) {
+    return { kind: 'percent', currency: resolvedCurrency, unit: '%' };
+  }
+
+  // Duration metrics (days, DSO, DPO, DIO, cycle/lead time)
+  if (
+    semType === 'duration' ||
+    formatHint === 'duration' ||
+    /^(d|day|days)$/i.test(unitRaw) ||
+    /days?|dso|dpo|dio|duration|leadtime|cycle/i.test(name)
+  ) {
+    return { kind: 'duration', currency: resolvedCurrency, unit: unitRaw || 'days' };
+  }
+
+  // Quantity metrics
+  if (semType === 'quantity' || formatHint === 'quantity' || Boolean(fieldMeta?.unit_field)) {
+    return { kind: 'quantity', currency: resolvedCurrency, unit: unitRaw };
+  }
+
+  // Count / numeric fallback
+  return { kind: 'number', currency: resolvedCurrency, unit: unitRaw };
+};
+
+export const formatAxisOrTooltipValue = (
+  value,
+  spec = { kind: 'number', currency: 'USD', unit: '' },
+  { compact = false, includeSymbol = true } = {}
+) => {
+  if (value === null || value === undefined || value === '') return '—';
+  const num = Number(value);
+  if (!Number.isFinite(num)) return '—';
+
+  const kind = spec?.kind || 'number';
+  if (kind === 'percent') {
+    return `${num.toFixed(compact ? 0 : 1)}%`;
+  }
+  if (kind === 'duration') {
+    return compact ? `${num.toFixed(0)} d` : `${num.toFixed(1)} ${spec.unit || 'days'}`;
+  }
+  if (kind === 'currency') {
+    return fmtCompactCurrency(num, spec.currency || 'USD', includeSymbol);
+  }
+  if (kind === 'quantity') {
+    const abs = Math.abs(num);
+    const body = abs >= 1_000_000
+      ? `${(num / 1_000_000).toFixed(compact ? 1 : 2)} M`
+      : abs >= 1_000
+        ? `${(num / 1_000).toFixed(compact ? 0 : 1)} K`
+        : compact
+          ? num.toFixed(0)
+          : num.toLocaleString(undefined, { maximumFractionDigits: 2 });
+    return !compact && spec.unit ? `${body} ${spec.unit}` : body;
+  }
+  const abs = Math.abs(num);
+  if (abs >= 1_000_000) return `${(num / 1_000_000).toFixed(compact ? 1 : 2)} M`;
+  if (abs >= 1_000) return `${(num / 1_000).toFixed(compact ? 0 : 1)} K`;
+  return compact
+    ? num.toFixed(0)
+    : num.toLocaleString(undefined, { maximumFractionDigits: 2 });
+};
+
 export const buildComboOption = (
   categories,
   barName,
   barData,
   lineName,
   lineData,
-  { currency = 'USD', lineIsPercent = false } = {}
-) => ({
-  tooltip: {
-    ...BASE_TOOLTIP,
-    axisPointer: { type: 'shadow', shadowStyle: { color: 'rgba(0,112,192,0.06)' } },
-    formatter: (params) => {
-      if (!Array.isArray(params) || params.length === 0) return '';
-      const header = `<div style="font-weight:700;color:#12345A;margin-bottom:4px;border-bottom:1px solid #E6EEF6;padding-bottom:3px">${params[0].axisValue}</div>`;
-      const lines = params.map((p) => {
-        const val = p.seriesIndex === 1 && lineIsPercent
-          ? `${Number(p.value).toFixed(1)}%`
-          : fmtCompactCurrency(p.value, currency, true);
-        return `<div style="display:flex;justify-content:space-between;gap:14px"><span>${p.marker}${p.seriesName}</span><strong>${val}</strong></div>`;
-      });
-      return header + lines.join('');
+  { currency = 'USD', lineIsPercent = false, barFormat = null, lineFormat = null } = {}
+) => {
+  const resolvedBarFmt = barFormat || { kind: 'currency', currency, unit: '' };
+  const resolvedLineFmt =
+    lineFormat ||
+    (lineIsPercent
+      ? { kind: 'percent', currency, unit: '%' }
+      : { kind: 'currency', currency, unit: '' });
+
+  return {
+    tooltip: {
+      ...BASE_TOOLTIP,
+      axisPointer: { type: 'shadow', shadowStyle: { color: 'rgba(0,112,192,0.06)' } },
+      formatter: (params) => {
+        if (!Array.isArray(params) || params.length === 0) return '';
+        const header = `<div style="font-weight:700;color:#12345A;margin-bottom:4px;border-bottom:1px solid #E6EEF6;padding-bottom:3px">${params[0].axisValue}</div>`;
+        const lines = params.map((p) => {
+          const fmtSpec = p.seriesIndex === 1 ? resolvedLineFmt : resolvedBarFmt;
+          const val = formatAxisOrTooltipValue(p.value, fmtSpec, { compact: false, includeSymbol: true });
+          return `<div style="display:flex;justify-content:space-between;gap:14px"><span>${p.marker}${p.seriesName}</span><strong>${val}</strong></div>`;
+        });
+        return header + lines.join('');
+      },
     },
-  },
-  legend: { show: true, top: 0, left: 'center', itemWidth: 11, itemHeight: 8, itemGap: 14, textStyle: { fontSize: 10, color: '#243447', fontFamily: FONT_FAMILY } },
-  grid: { left: 48, right: 44, top: 32, bottom: 26 },
-  xAxis: { type: 'category', data: categories, ...BASE_AXIS, splitLine: { show: false } },
-  yAxis: [
-    {
-      type: 'value',
-      ...BASE_AXIS,
-      axisLabel: { ...BASE_AXIS.axisLabel, formatter: (v) => (v >= 1000 ? `${(v / 1000).toFixed(0)}K` : v) },
-    },
-    {
-      type: 'value',
-      ...BASE_AXIS,
-      splitLine: { show: false },
-      axisLabel: { ...BASE_AXIS.axisLabel, formatter: (v) => (lineIsPercent ? `${v}%` : fmtCompactCurrency(v, currency)) },
-    },
-  ],
-  series: [
-    {
-      name: barName,
-      type: 'bar',
-      barMaxWidth: 30,
-      cursor: 'pointer',
-      itemStyle: { color: '#1769B0', borderRadius: [2, 2, 0, 0] },
-      data: barData,
-    },
-    {
-      name: lineName,
-      type: 'line',
-      yAxisIndex: 1,
-      smooth: false,
-      symbol: 'circle',
-      symbolSize: 7,
-      lineStyle: { width: 2.4, color: '#13A6A0' },
-      itemStyle: { color: '#13A6A0', borderColor: '#FFFFFF', borderWidth: 2 },
-      data: lineData,
-    },
-  ],
-});
+    legend: { show: true, top: 0, left: 'center', itemWidth: 11, itemHeight: 8, itemGap: 14, textStyle: { fontSize: 10, color: '#243447', fontFamily: FONT_FAMILY } },
+    grid: { left: 10, right: 10, top: 32, bottom: 8, containLabel: true },
+    xAxis: buildCategoryXAxis(categories),
+    yAxis: [
+      {
+        type: 'value',
+        ...BASE_AXIS,
+        axisLabel: {
+          ...BASE_AXIS.axisLabel,
+          formatter: (v) => formatAxisOrTooltipValue(v, resolvedBarFmt, { compact: true, includeSymbol: false }),
+        },
+      },
+      {
+        type: 'value',
+        ...BASE_AXIS,
+        splitLine: { show: false },
+        axisLabel: {
+          ...BASE_AXIS.axisLabel,
+          formatter: (v) => formatAxisOrTooltipValue(v, resolvedLineFmt, { compact: true, includeSymbol: resolvedLineFmt.kind === 'currency' }),
+        },
+      },
+    ],
+    series: [
+      {
+        name: barName,
+        type: 'bar',
+        barMaxWidth: 30,
+        cursor: 'pointer',
+        itemStyle: { color: '#1769B0', borderRadius: [2, 2, 0, 0] },
+        data: barData,
+      },
+      {
+        name: lineName,
+        type: 'line',
+        yAxisIndex: 1,
+        smooth: false,
+        symbol: 'circle',
+        symbolSize: 7,
+        lineStyle: { width: 2.4, color: '#13A6A0' },
+        itemStyle: { color: '#13A6A0', borderColor: '#FFFFFF', borderWidth: 2 },
+        data: lineData,
+      },
+    ],
+  };
+};
 
 export const buildHorizontalBarOption = (
   labels,
@@ -271,9 +392,11 @@ export const buildHorizontalBarOption = (
       axisTick: { show: false },
       axisLabel: {
         color: '#243447',
-        fontSize: 9.8,
+        fontSize: 10,
         fontFamily: FONT_FAMILY,
-        formatter: (v) => (String(v).length > 16 ? `${String(v).slice(0, 15)}…` : v),
+        interval: 0,
+        lineHeight: 12,
+        formatter: (v) => wrapLabel(v, 18),
       },
     },
   ];
@@ -327,7 +450,7 @@ export const buildHorizontalBarOption = (
       },
     },
     // Reserves 60px for longest bar value label + 12px gap + 60px fixed far-right variance column
-    grid: { left: 108, right: hasVariance ? 132 : 58, top: 8, bottom: 16 },
+    grid: { left: 10, right: hasVariance ? 132 : 58, top: 8, bottom: 8, containLabel: true },
     xAxis: {
       type: 'value',
       ...BASE_AXIS,
@@ -375,7 +498,7 @@ export const buildStacked100BarOption = (yLabels, stackSeries) => ({
     valueFormatter: (v) => `${Number(v).toFixed(1)}%`,
   },
   legend: { show: true, top: 0, left: 'center', itemWidth: 11, itemHeight: 8, itemGap: 14, textStyle: { fontSize: 10, color: '#243447', fontFamily: FONT_FAMILY } },
-  grid: { left: 86, right: 16, top: 32, bottom: 20 },
+  grid: { left: 10, right: 16, top: 32, bottom: 8, containLabel: true },
   xAxis: {
     type: 'value',
     min: 0,
@@ -389,7 +512,7 @@ export const buildStacked100BarOption = (yLabels, stackSeries) => ({
     data: yLabels,
     axisLine: { lineStyle: { color: '#CBD5E1' } },
     axisTick: { show: false },
-    axisLabel: { color: '#243447', fontSize: 9.8, fontFamily: FONT_FAMILY },
+    axisLabel: { color: '#243447', fontSize: 10, fontFamily: FONT_FAMILY, interval: 0, formatter: (v) => wrapLabel(v, 18) },
   },
   series: stackSeries.map((s) => ({
     name: s.name,
@@ -405,9 +528,22 @@ export const buildStacked100BarOption = (yLabels, stackSeries) => ({
 export const buildDonutOption = (
   items,
   centerTotalText = '',
-  { center = ['50%', '50%'], innerRadius = '60%', outerRadius = '88%', subtitle = 'Total' } = {}
+  { center = ['34%', '50%'], innerRadius = '56%', outerRadius = '82%', subtitle = 'Total', currency = 'USD', showLegend = true } = {}
 ) => ({
-  color: ['#12345A', '#1769C2', '#2589E8', '#6FB3F2', '#A8D5F2'],
+  color: ['#12345A', '#1769C2', '#2589E8', '#6FB3F2', '#A8D5F2', '#0D9488'],
+  legend: showLegend
+    ? {
+        show: true,
+        orient: 'vertical',
+        right: 6,
+        top: 'middle',
+        itemWidth: 10,
+        itemHeight: 10,
+        itemGap: 8,
+        textStyle: { fontSize: 10.5, color: '#243447', fontFamily: FONT_FAMILY },
+        formatter: (name) => (String(name).length > 20 ? `${String(name).slice(0, 19)}…` : name),
+      }
+    : undefined,
   tooltip: {
     trigger: 'item',
     confine: true,
@@ -417,7 +553,7 @@ export const buildDonutOption = (
     padding: [9, 12],
     textStyle: { color: '#172B45', fontSize: 11.5, fontFamily: FONT_FAMILY },
     extraCssText: 'border-left: 3px solid #1769C2; box-shadow: 0 8px 24px rgba(11,37,69,0.16); border-radius: 4px;',
-    formatter: (p) => `<strong style="color:#12345A">${p.name}</strong><br/>${fmtCompactCurrency(p.value, 'USD', true)} <span style="color:#64748B">(${p.percent}%)</span>`,
+    formatter: (p) => `<strong style="color:#12345A">${p.name}</strong><br/>${fmtCompactCurrency(p.value, currency, true)} <span style="color:#64748B">(${p.percent}%)</span>`,
   },
   series: [
     {

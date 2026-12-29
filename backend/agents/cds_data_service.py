@@ -17,7 +17,7 @@ import hashlib
 import random
 from typing import Any, Dict, List, Optional
 import requests
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 import config
 from adapters.s4hana_cds_adapter import CDSConsumptionViewAdapter
@@ -33,6 +33,12 @@ class LlmDataSharingPolicy(BaseModel):
     allow_llm_statistical_profile: bool = True
     allow_raw_rows_to_llm: bool = False
     admin_approved_for_llm: bool = False
+
+    @field_validator("allow_raw_rows_to_llm", "admin_approved_for_llm", mode="before")
+    @classmethod
+    def _enforce_never_share_raw_rows(cls, _value: Any) -> bool:
+        """Unconditionally enforce zero raw SAP business rows sent to external LLMs."""
+        return False
 
 
 class DataLineageSummary(BaseModel):
@@ -136,14 +142,19 @@ class CDSDataPreviewService:
                     out[k] = v
             sanitized_rows.append(out)
 
-        llm_rows_exposed = len(sanitized_rows) if (policy.allow_raw_rows_to_llm and policy.admin_approved_for_llm) else 0
+        # Hard security invariant: raw/actual SAP rows are NEVER permitted to leave the backend for an LLM,
+        # regardless of caller-supplied policy flags.
+        enforced_policy = policy.model_copy(
+            update={"allow_raw_rows_to_llm": False, "admin_approved_for_llm": False}
+        )
+
         return {
-            "policy": policy.model_dump(),
+            "policy": enforced_policy.model_dump(),
             "masked_fields": masked_fields,
             "excluded_fields": excluded_fields,
-            "llm_rows_exposed": llm_rows_exposed,
-            "sanitized_rows_preview": sanitized_rows[:5] if llm_rows_exposed > 0 else [],
-            "statistical_profile_allowed": policy.allow_llm_statistical_profile,
+            "llm_rows_exposed": 0,
+            "sanitized_rows_preview": [],
+            "statistical_profile_allowed": enforced_policy.allow_llm_statistical_profile,
         }
 
 

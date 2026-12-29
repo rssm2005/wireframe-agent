@@ -69,6 +69,7 @@ class ClassifiedField(BaseModel):
     unit: Optional[str] = None
     unit_field: Optional[str] = None
     currency_field: Optional[str] = None
+    time_granularity: Optional[str] = None
     source_relationship: Optional[str] = None
     annotations: Dict[str, Any] = Field(default_factory=dict)
     kpi_suitable: bool = False
@@ -254,9 +255,23 @@ def _classify_role(
         if field.currency_field or field.unit_field or field.unit:
             evidence.append(f"Numeric dataType={dt} bound to unit/currency metadata")
             return ClassifiedRole.MEASURE, 0.88, evidence
-        if field.is_key or agg == "NONE" or field.aggregatable is False:
-            evidence.append(f"Numeric dataType={dt} treated as dimension (key={field.is_key}, agg={agg or 'none'})")
-            return ClassifiedRole.DIMENSION, 0.82, evidence
+        low_name = field.technical_name.lower()
+        is_org_geo_id = bool(
+            field.is_key
+            or agg == "NONE"
+            or field.aggregatable is False
+            or _has_geo_annotation(anns)
+            or anns.get("ObjectModel.foreignKey.association")
+            or field.semantic_object
+            or any(tok in low_name for tok in (
+                "organization", "office", "employee", "country", "region",
+                "companycode", "plant", "division", "channel", "salesgroup",
+                "code", "year", "month", "quarter", "id",
+            ))
+        )
+        if is_org_geo_id:
+            evidence.append(f"Numeric dataType={dt} treated as dimension (org/geo/identifier/key semantics)")
+            return ClassifiedRole.DIMENSION, 0.86, evidence
         evidence.append(f"Numeric dataType={dt} without explicit role annotation (assumed measure)")
         return ClassifiedRole.MEASURE, 0.60, evidence
 
@@ -324,13 +339,13 @@ def _classify_measure_semantic_type(field: RawFieldMetadata) -> tuple[str, List[
     agg = (field.aggregation or "").upper()
     evidence: List[str] = []
 
-    if field.currency_field or sap_sem == "amount":
+    if field.currency_field or sap_sem == "amount" or field.technical_name.lower().endswith(("ineur", "inusd", "ingbp", "ininr")):
         evidence.append(
-            f"Currency semantic from {'Measures.ISOCurrency=' + field.currency_field if field.currency_field else 'sap:semantics=amount'}"
+            f"Currency semantic from {'Measures.ISOCurrency=' + field.currency_field if field.currency_field else 'sap:semantics=amount / currency suffix'}"
         )
         return "currency", evidence
-    if unit_upper in RATIO_UNITS or anns.get("AnalyticsDetails.calculatedMeasure") is True:
-        evidence.append(f"Ratio semantic from unit/calculated annotation ({field.unit or 'calculated'})")
+    if unit_upper in RATIO_UNITS:
+        evidence.append(f"Ratio semantic from unit '{field.unit}'")
         return "ratio", evidence
     if unit_upper in DURATION_UNITS:
         evidence.append(f"Duration semantic from unit '{field.unit}'")
@@ -340,6 +355,9 @@ def _classify_measure_semantic_type(field: RawFieldMetadata) -> tuple[str, List[
             f"Quantity semantic from {'Measures.Unit=' + field.unit_field if field.unit_field else 'sap:semantics=quantity'}"
         )
         return "quantity", evidence
+    if anns.get("AnalyticsDetails.calculatedMeasure") is True:
+        evidence.append("Ratio semantic from AnalyticsDetails.calculatedMeasure=true")
+        return "ratio", evidence
     if agg in ("COUNT", "COUNT_DISTINCT"):
         evidence.append(f"Count semantic from Aggregation.default={agg}")
         return "count", evidence

@@ -7,6 +7,8 @@ const DashboardHeader = ({
   modelId = '',
   isDemo = true,
   recordCount = null,
+  isEditMode = false,
+  onToggleEditMode = null,
   onBackToWorkflow,
   onToggleBlueprint,
   showBlueprint = false,
@@ -21,15 +23,37 @@ const DashboardHeader = ({
     <header className="sac-header" role="banner">
       <div className="sac-header-left">
         <span className="sac-brand-group">
-          <span className="sac-brand-icon" aria-hidden="true">
-            <BarChart3 size={13} strokeWidth={2.5} />
+          <img src="/Yash.png" alt="YASH Technologies" className="sac-yash-logo" />
+          <span className="sac-brand-text-wrap">
+            <span className="sac-brand-mark">Wireframe Agent</span>
+            <span className="sac-brand-subtitle">Intelligent SAC Dashboard Designer</span>
           </span>
-          <span className="sac-brand-mark">SAP Analytics Cloud</span>
         </span>
       </div>
 
       <div className="sac-header-right">
         <div className="sac-header-actions">
+          {onToggleEditMode && (
+            <div className={`sac-mode-switch-wrap ${isEditMode ? 'is-edit' : ''}`}>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={isEditMode}
+                aria-label={isEditMode ? 'Switch to View Mode' : 'Switch to Edit Mode'}
+                className={`sac-mode-switch ${isEditMode ? 'is-on' : ''}`}
+                onClick={onToggleEditMode}
+                title={isEditMode ? 'Edit Mode: Dashboard is editable. Click to lock.' : 'View Mode: Dashboard is read-only. Click to edit.'}
+              >
+                <span className="sac-mode-switch-thumb" />
+              </button>
+              <span
+                className="sac-mode-switch-label"
+                onClick={onToggleEditMode}
+              >
+                {isEditMode ? 'Edit Mode' : 'View Mode'}
+              </span>
+            </div>
+          )}
           {onBackToWorkflow && (
             <button
               type="button"

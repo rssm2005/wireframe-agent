@@ -1,3 +1,4 @@
+import { useRef, useEffect } from 'react';
 import ReactECharts from 'echarts-for-react';
 import { Info } from 'lucide-react';
 import { resolveSacChartType } from '../../utils/sacVisualizationRegistry';
@@ -14,34 +15,64 @@ const ChartCard = ({
   emptyMessage = 'No records match the active filters.',
   footerNote = '',
   headerExtra = null,
+  isEditMode = false,
+  editToolbar = null,
+  draggable = false,
+  isDragOver = false,
+  onDragStart = null,
+  onDragOver = null,
+  onDrop = null,
+  onDragEnd = null,
   interactive = false,
   selected = false,
   onChartClick = null,
   children = null,
 }) => {
   const sacInfo = resolveSacChartType(sacType);
-  const onEvents = onChartClick ? { click: onChartClick } : undefined;
+  const canInteract = Boolean(onChartClick);
+  const onEvents = canInteract ? { click: onChartClick } : undefined;
+  const isDraggable = Boolean(isEditMode && draggable);
+  const bodyRef = useRef(null);
+  const chartRef = useRef(null);
+  const effectiveHeight = (empty || unavailable) ? Math.min(height, 130) : height;
+
+  useEffect(() => {
+    const el = bodyRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') return undefined;
+    const ro = new ResizeObserver(() => {
+      try {
+        chartRef.current?.getEchartsInstance()?.resize();
+      } catch {
+        // Ignore resize before chart mount
+      }
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
 
   return (
     <article
-      className={`sac-card ${interactive ? 'is-interactive' : ''} ${selected ? 'is-selected' : ''}`}
+      className={`sac-card ${interactive ? 'is-interactive' : ''} ${selected ? 'is-selected' : ''} ${isEditMode && isDragOver ? 'is-drag-over' : ''}`}
       data-sac-widget={sacInfo.type}
-      title={sacInfo.remapped ? sacInfo.reason : `SAC Widget: ${sacInfo.def.sacName}`}
+      draggable={isDraggable}
+      onDragStart={isDraggable ? onDragStart : undefined}
+      onDragOver={isEditMode ? onDragOver : undefined}
+      onDrop={isEditMode ? onDrop : undefined}
+      onDragEnd={isEditMode ? onDragEnd : undefined}
     >
       <div className="sac-card-header">
-        <h3 className="sac-card-title" title={title}>{title}</h3>
+        <div style={{ minWidth: 0, flex: 1 }}>
+          <h3 className="sac-card-title" title={title}>{title}</h3>
+          {subtitle && <p className="sac-card-subtitle" title={subtitle}>{subtitle}</p>}
+        </div>
         <div className="sac-card-header-right">
-          {interactive && !unavailable && !empty && (
-            <span className="sac-interactive-hint" title="Click a bar, slice, or point to cross-filter the dashboard">
-              Click to filter
-            </span>
-          )}
-          {subtitle && <span className="sac-card-subtitle">{subtitle}</span>}
           {headerExtra}
         </div>
       </div>
 
-      <div className="sac-card-body" style={{ height: `${height}px` }}>
+      {isEditMode && editToolbar}
+
+      <div ref={bodyRef} className="sac-card-body" style={{ height: `${effectiveHeight}px` }}>
         {unavailable ? (
           <div className="sac-unavailable-box">
             <Info size={16} color="#0070C0" style={{ flexShrink: 0 }} aria-hidden="true" />
@@ -56,6 +87,7 @@ const ChartCard = ({
           children
         ) : option ? (
           <ReactECharts
+            ref={chartRef}
             option={{ animation: true, animationDuration: 260, ...option }}
             notMerge={true}
             style={{ height: '100%', width: '100%' }}

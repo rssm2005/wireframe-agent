@@ -44,7 +44,7 @@ function sanitizeDisplayUnit(rawUnit) {
   if (s.length > 6 && (low.includes('currency') || low.includes('quantityunit') || low.includes('uom') || low.includes('_field'))) {
     return '';
   }
-  return s;
+  return s.toUpperCase();
 }
 
 const KPICard = ({
@@ -61,6 +61,7 @@ const KPICard = ({
   tooltip = '',
   unavailable = false,
   unavailableHint = '',
+  isEditMode = false,
   onEdit = null,
 }) => {
   const displayUnit = sanitizeDisplayUnit(unit);
@@ -93,12 +94,13 @@ const KPICard = ({
         <span className="sac-kpi-title" title={title}>{title}</span>
         <div style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', flexShrink: 0, marginTop: '1px' }}>
           {!isUnavailable && displayUnit && <span className="sac-kpi-unit">{displayUnit}</span>}
-          {onEdit && (
+          {isEditMode && onEdit && (
             <button
               type="button"
               className="sac-kpi-edit-btn"
               onClick={(e) => {
                 e.stopPropagation();
+                if (!isEditMode) return;
                 onEdit();
               }}
               title={`Edit ${title}`}

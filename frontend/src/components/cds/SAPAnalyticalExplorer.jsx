@@ -151,14 +151,16 @@ const SAPAnalyticalExplorer = ({ apiBase = '' }) => {
   };
 
   const handleViewRawXml = async () => {
+    const target = metadata?.model_name || modelInput.trim();
+    if (!target) return;
     setRawXmlModal(true);
     setLoadingRawXml(true);
     try {
-      const res = await axios.get(`${apiBase}/api/raw-metadata`, { responseType: 'text' });
+      const res = await axios.get(`${apiBase}/api/raw-cds/${encodeURIComponent(target)}`, { responseType: 'text' });
       setRawXml(typeof res.data === 'string' ? res.data : JSON.stringify(res.data, null, 2));
     } catch (err) {
       const payload = err.response?.data;
-      setRawXml(`Error loading raw $metadata: ${payload?.detail || err.message}`);
+      setRawXml(`Error loading raw CDS DDL: ${payload?.detail || err.message}`);
     } finally {
       setLoadingRawXml(false);
     }

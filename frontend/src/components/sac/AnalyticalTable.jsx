@@ -84,7 +84,7 @@ const AnalyticalTable = ({
   };
 
   return (
-    <article className="sac-card">
+    <article className="sac-card sac-table-card">
       <div className="sac-card-header">
         <h3 className="sac-card-title" title={title}>{title}</h3>
         <div className="sac-card-header-right">
@@ -123,7 +123,10 @@ const AnalyticalTable = ({
         </div>
       </div>
 
-      <div className="sac-card-body sac-table-scroll" style={{ height: `${height}px` }}>
+      <div
+        className="sac-card-body sac-table-scroll"
+        style={height && height !== 'auto' ? { height: `${height}px` } : undefined}
+      >
         {unavailable ? (
           <div className="sac-unavailable-box">
             <div>
@@ -176,12 +179,12 @@ const AnalyticalTable = ({
                         style={{
                           textAlign: col.align || 'left',
                           fontVariantNumeric: col.numeric ? 'tabular-nums' : undefined,
-                          whiteSpace: col.wrap ? 'normal' : 'nowrap',
-                          maxWidth: col.maxWidth,
-                          overflow: col.maxWidth ? 'hidden' : undefined,
-                          textOverflow: col.maxWidth ? 'ellipsis' : undefined,
+                          whiteSpace: col.numeric ? 'nowrap' : 'normal',
+                          wordBreak: col.numeric ? 'normal' : 'break-word',
+                          padding: '4px 6px',
+                          lineHeight: 1.25,
                         }}
-                        title={typeof val === 'string' && col.maxWidth ? val : undefined}
+                        title={val !== null && val !== undefined ? String(val) : undefined}
                       >
                         {rendered}
                       </td>

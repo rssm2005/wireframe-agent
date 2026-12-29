@@ -168,6 +168,9 @@ def build_freestyle_sql(
     view_name: str,
     params: Optional[Dict[str, Any]] = None,
     param_types: Optional[Dict[str, str]] = None,
+    where_clauses: Optional[List[str]] = None,
+    select_clause: str = "*",
+    distinct: bool = False,
 ) -> str:
     """
     Build ABAP SQL for ADT freestyle data preview.
@@ -175,21 +178,25 @@ def build_freestyle_sql(
     SELECT * FROM <VIEW>( p1 = 'v1', p2 = 'v2' )
     """
     upper_view = view_name.strip().upper()
-    if not params:
-        return f"SELECT * FROM {upper_view}"
+    kw = "SELECT DISTINCT" if distinct else "SELECT"
+    source_expr = upper_view
 
-    type_map = {k.lower(): v for k, v in (param_types or {}).items()}
-    assignments: List[str] = []
-    for key, val in params.items():
-        if val is None or str(val).strip() == "":
-            continue
-        p_type = type_map.get(key.lower(), "")
-        formatted = _format_abap_param_value(val, p_type)
-        assignments.append(f"{key} = '{formatted}'")
+    if params:
+        type_map = {k.lower(): v for k, v in (param_types or {}).items()}
+        assignments: List[str] = []
+        for key, val in params.items():
+            if val is None or str(val).strip() == "":
+                continue
+            p_type = type_map.get(key.lower(), "")
+            formatted = _format_abap_param_value(val, p_type)
+            assignments.append(f"{key} = '{formatted}'")
+        if assignments:
+            source_expr = f"{upper_view}( {', '.join(assignments)} )"
 
-    if not assignments:
-        return f"SELECT * FROM {upper_view}"
-    return f"SELECT * FROM {upper_view}( {', '.join(assignments)} )"
+    sql = f"{kw} {select_clause} FROM {source_expr}"
+    if where_clauses:
+        sql += " WHERE " + " AND ".join(where_clauses)
+    return sql
 
 
 def resolve_default_cds_params(
@@ -255,6 +262,20 @@ def resolve_default_cds_params(
             resolved[name] = "01".rjust(n, "0")[-n:] if n >= 2 else "1"
 
     return resolved, param_types
+
+
+_VALID_VIEW_NAME_RE = re.compile(r"^[A-Za-z0-9_/$]+$")
+
+
+def _validate_view_name(view_name: str) -> str:
+    cleaned = (view_name or "").strip().upper()
+    if not cleaned or not _VALID_VIEW_NAME_RE.fullmatch(cleaned):
+        raise SAPADTError(
+            status_code=400,
+            detail=f"Invalid SAP CDS view name: '{view_name}'. Only alphanumeric, '_', '/', and '$' characters are allowed.",
+            url="",
+        )
+    return cleaned
 
 
 class SAPADTClient:
@@ -433,7 +454,7 @@ class SAPADTClient:
 
     async def fetch_ddl_source(self, view_name: str) -> Tuple[str, str]:
         """Fetch raw CDS DDL source text (with 120s cache) and return (ddl_text, url)."""
-        key = view_name.strip().upper()
+        key = _validate_view_name(view_name)
         now = time.monotonic()
         cached = self._ddl_cache.get(key)
         if cached and (now - cached[0]) < 120.0:
@@ -487,13 +508,21 @@ class SAPADTClient:
         return results
 
     async def fetch_object_properties(self, view_name: str) -> Dict[str, Optional[str]]:
-        """Fetch optional ADT object properties XML (description, package, responsible, changedOn)."""
+        """Fetch optional ADT object properties XML (with configurable TTL cache, default 120s)."""
+        key = _validate_view_name(view_name)
+        ttl = float(getattr(config, "ADT_PROPS_CACHE_TTL_SECONDS", 120.0) or 120.0)
+        now = time.monotonic()
+        cached = self._props_cache.get(key)
+        if cached and (now - cached[0]) < ttl:
+            return cached[1]
         url = self.get_object_properties_url(view_name)
         try:
             response = await self._request("GET", url, accept="application/xml")
             if response.status_code >= 400:
                 return {"description": None, "package": None, "responsible": None, "changedOn": None}
-            return _parse_adt_properties_xml(response.content)
+            parsed = _parse_adt_properties_xml(response.content)
+            self._props_cache[key] = (now, parsed)
+            return parsed
         except SAPADTError:
             return {"description": None, "package": None, "responsible": None, "changedOn": None}
 
@@ -546,8 +575,8 @@ class SAPADTClient:
         row_count = min(max(1, int(top)), 20)
         base_url = self.get_base_url()
         sap_client = self.get_sap_client()
-        upper_view = view_name.strip().upper()
-        csrf_token = await self.fetch_csrf_token(view_name)
+        upper_view = _validate_view_name(view_name)
+        csrf_token = await self.fetch_csrf_token(upper_view)
 
         accept_dp = "application/vnd.sap.adt.datapreview.table.v1+xml, application/xml"
         freestyle_url = f"{base_url}/sap/bc/adt/datapreview/freestyle?rowCount={row_count}&sap-client={sap_client}"
@@ -617,6 +646,94 @@ class SAPADTClient:
                 if fs_parsed["rowCount"] > 0:
                     return fs_parsed
         return parsed
+
+    async def fetch_filtered_data_preview(
+        self,
+        view_name: str,
+        where_clauses: Optional[List[str]] = None,
+        top: int = 100,
+        params: Optional[Dict[str, Any]] = None,
+        param_types: Optional[Dict[str, str]] = None,
+    ) -> Dict[str, Any]:
+        """Execute filtered ABAP SQL query via SAP ADT freestyle DataPreview."""
+        row_count = min(max(1, int(top)), 200)
+        base_url = self.get_base_url()
+        sap_client = self.get_sap_client()
+        upper_view = _validate_view_name(view_name)
+        csrf_token = await self.fetch_csrf_token(upper_view)
+
+        accept_dp = "application/vnd.sap.adt.datapreview.table.v1+xml, application/xml"
+        freestyle_url = f"{base_url}/sap/bc/adt/datapreview/freestyle?rowCount={row_count}&sap-client={sap_client}"
+        sql = build_freestyle_sql(
+            upper_view,
+            params=params,
+            param_types=param_types,
+            where_clauses=where_clauses,
+        )
+        resp = await self._request(
+            "POST",
+            freestyle_url,
+            accept=accept_dp,
+            extra_headers={
+                "Content-Type": "text/plain",
+                "x-csrf-token": csrf_token,
+            },
+            content=sql.encode("utf-8"),
+        )
+        self._raise_for_status(resp, freestyle_url, context=f"Filtered data preview for '{upper_view}'")
+        return _parse_adt_datapreview_xml(resp.content, url=freestyle_url, max_rows=row_count)
+
+    async def fetch_dimension_values(
+        self,
+        view_name: str,
+        field_name: str,
+        search: str = "",
+        limit: int = 25,
+        params: Optional[Dict[str, Any]] = None,
+        param_types: Optional[Dict[str, str]] = None,
+    ) -> List[str]:
+        """Server-side value help for high-cardinality dimensions via SELECT DISTINCT."""
+        if not re.fullmatch(r"[A-Za-z0-9_]+", field_name or ""):
+            raise SAPADTError(status_code=400, detail=f"Invalid CDS field name: '{field_name}'", url="")
+        safe_field = field_name.upper()
+        where: List[str] = []
+        if search and search.strip():
+            escaped = search.strip().replace("'", "''")
+            where.append(f"{safe_field} LIKE '%{escaped}%'")
+
+        base_url = self.get_base_url()
+        sap_client = self.get_sap_client()
+        upper_view = _validate_view_name(view_name)
+        csrf_token = await self.fetch_csrf_token(upper_view)
+        row_count = min(max(1, int(limit)), 100)
+        accept_dp = "application/vnd.sap.adt.datapreview.table.v1+xml, application/xml"
+        freestyle_url = f"{base_url}/sap/bc/adt/datapreview/freestyle?rowCount={row_count}&sap-client={sap_client}"
+        sql = build_freestyle_sql(
+            upper_view,
+            params=params,
+            param_types=param_types,
+            where_clauses=where or None,
+            select_clause=safe_field,
+            distinct=True,
+        )
+        resp = await self._request(
+            "POST",
+            freestyle_url,
+            accept=accept_dp,
+            extra_headers={
+                "Content-Type": "text/plain",
+                "x-csrf-token": csrf_token,
+            },
+            content=sql.encode("utf-8"),
+        )
+        self._raise_for_status(resp, freestyle_url, context=f"Value help for '{upper_view}.{safe_field}'")
+        parsed = _parse_adt_datapreview_xml(resp.content, url=freestyle_url, max_rows=row_count)
+        vals: List[str] = []
+        for r in parsed.get("rows", []):
+            for v in r.values():
+                if v is not None and str(v).strip() != "":
+                    vals.append(str(v).strip())
+        return sorted(set(vals))
 
 
 sap_adt_client = SAPADTClient()

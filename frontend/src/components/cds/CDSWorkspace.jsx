@@ -38,6 +38,7 @@ const CDSWorkspace = ({ apiBase = '', onDashboardActiveChange }) => {
 
   const [acceptedKpiIdsByModel, setAcceptedKpiIdsByModel] = useState({});
   const [acceptedChartIdsByModel, setAcceptedChartIdsByModel] = useState({});
+  const [acceptedFilterIdsByModel, setAcceptedFilterIdsByModel] = useState({});
   const [dashboards, setDashboards] = useState([]);
   const [generatedDashboards, setGeneratedDashboards] = useState([]);
 
@@ -267,7 +268,7 @@ const CDSWorkspace = ({ apiBase = '', onDashboardActiveChange }) => {
         };
         await Promise.all([worker(), worker(), worker()]);
       } catch (err) {
-        if (!cancelled) setError(`Unable to load SAP CDS Views (${err.message}).`);
+        if (!cancelled) setError(`Unable to load SAP CDS Views (${err.response?.data?.detail || err.message || 'Unknown error'}).`);
       }
     }, 350);
 
@@ -471,49 +472,7 @@ const CDSWorkspace = ({ apiBase = '', onDashboardActiveChange }) => {
           data.exploratory_rows = [...coercedRows, ...dummyRows];
         }
       }
-      // Ensure at least 4 recommended charts per model
-      const curCharts = [...(data.recommended_charts || [])];
-      if (curCharts.length < 4) {
-        const cm = data.classified_model || {};
-        const availDims = [
-          ...(cm.dimensions || []).filter((d) => !d.is_hidden),
-          ...(cm.time_dimensions || []).filter((d) => !d.is_hidden),
-        ];
-        const availMeas = (cm.measures || []).filter((m) => !m.is_hidden);
-        const existingSigs = new Set(curCharts.map((c) => `${c.measure}__${(c.dimensions || []).join(',')}`));
-        const chartTypes = ['bar_column', 'donut', 'line', 'stacked_bar_column'];
-        let tIdx = 0;
-        for (const d of availDims) {
-          if (curCharts.length >= 4) break;
-          for (const m of availMeas) {
-            if (curCharts.length >= 4) break;
-            const sig = `${m.technical_name}__${d.technical_name}`;
-            if (existingSigs.has(sig)) continue;
-            existingSigs.add(sig);
-            const ctype = chartTypes[tIdx % chartTypes.length];
-            tIdx += 1;
-            curCharts.push({
-              chart_id: `ch_${modelId.toLowerCase()}_auto_${curCharts.length + 1}`,
-              source_model_id: modelId,
-              source_model_name: cm.display_name || modelId,
-              chart_type: ctype,
-              sac_display_name: ctype === 'donut' ? 'Donut' : ctype === 'line' ? 'Line' : 'Bar / Column',
-              measure: m.technical_name,
-              secondary_measure: null,
-              dimensions: [d.technical_name],
-              aggregation: 'SUM',
-              title: `${m.label || m.technical_name} by ${d.label || d.technical_name}`,
-              subtitle: cm.display_name || modelId,
-              analytical_question: `How does ${m.label || m.technical_name} vary by ${d.label || d.technical_name}?`,
-              business_purpose: `Breaks down ${m.label || m.technical_name} across ${d.label || d.technical_name}.`,
-              suitability_score: Math.max(75, 84 - curCharts.length),
-              sac_compatible: true,
-            });
-          }
-        }
-        data.recommended_charts = curCharts;
-      }
-
+      // Pass backend chart recommendations through untouched — never fabricate charts client-side.
       setModelAnalyses((prev) => ({ ...prev, [modelId]: data }));
       setAcceptedKpiIdsByModel((prev) => ({
         ...prev,
@@ -522,6 +481,10 @@ const CDSWorkspace = ({ apiBase = '', onDashboardActiveChange }) => {
       setAcceptedChartIdsByModel((prev) => ({
         ...prev,
         [modelId]: new Set((data.recommended_charts || []).map((c) => c.chart_id)),
+      }));
+      setAcceptedFilterIdsByModel((prev) => ({
+        ...prev,
+        [modelId]: prev[modelId] || new Set((data.recommended_filters || []).map((f) => f.filter_id)),
       }));
       return data;
     } finally {
@@ -567,6 +530,8 @@ const CDSWorkspace = ({ apiBase = '', onDashboardActiveChange }) => {
           const an = modelAnalyses[mid];
           const kSet = acceptedKpiIdsByModel[mid] || new Set();
           const cSet = acceptedChartIdsByModel[mid] || new Set();
+          const fSet = acceptedFilterIdsByModel[mid] || new Set();
+          const acceptedFilters = (an.recommended_filters || []).filter((f) => fSet.has(f.filter_id));
           const widgets = [
             ...(an.scored_kpis || []).filter((s) => kSet.has(s.kpi.kpi_id)).map((s) => ({
               widget_id: `${mid}__${s.kpi.kpi_id}`,
@@ -576,11 +541,11 @@ const CDSWorkspace = ({ apiBase = '', onDashboardActiveChange }) => {
               kpi: s.kpi,
               label: s.kpi.kpi_name,
             })),
-            ...(an.recommended_charts || []).filter((c) => cSet.has(c.chart_id)).map((c) => ({
+            ...(an.recommended_charts || []).filter((c) => cSet.has(c.chart_id)).map((c, idx) => ({
               widget_id: `${mid}__${c.chart_id}`,
               kind: 'chart',
               source_model_id: mid,
-              size: 'third',
+              size: (c.col_span === 6 || idx < 2) ? 'half' : 'third',
               chart: c,
               label: c.title,
             })),
@@ -591,6 +556,7 @@ const CDSWorkspace = ({ apiBase = '', onDashboardActiveChange }) => {
             name: `${shortName} Dashboard`,
             layout_mode: 'per_model',
             widgets,
+            accepted_filters: acceptedFilters,
           };
         });
       setDashboards(init);
@@ -608,6 +574,8 @@ const CDSWorkspace = ({ apiBase = '', onDashboardActiveChange }) => {
           const an = modelAnalyses[mid];
           const kSet = acceptedKpiIdsByModel[mid] || new Set();
           const cSet = acceptedChartIdsByModel[mid] || new Set();
+          const fSet = acceptedFilterIdsByModel[mid] || new Set();
+          const acceptedFilters = (an.recommended_filters || []).filter((f) => fSet.has(f.filter_id));
           const widgets = [
             ...(an.scored_kpis || []).filter((s) => kSet.has(s.kpi.kpi_id)).map((s) => ({
               widget_id: `${mid}__${s.kpi.kpi_id}`,
@@ -617,11 +585,11 @@ const CDSWorkspace = ({ apiBase = '', onDashboardActiveChange }) => {
               kpi: s.kpi,
               label: s.kpi.kpi_name,
             })),
-            ...(an.recommended_charts || []).filter((c) => cSet.has(c.chart_id)).map((c) => ({
+            ...(an.recommended_charts || []).filter((c) => cSet.has(c.chart_id)).map((c, idx) => ({
               widget_id: `${mid}__${c.chart_id}`,
               kind: 'chart',
               source_model_id: mid,
-              size: 'third',
+              size: (c.col_span === 6 || idx < 2) ? 'half' : 'third',
               chart: c,
               label: c.title,
             })),
@@ -632,6 +600,7 @@ const CDSWorkspace = ({ apiBase = '', onDashboardActiveChange }) => {
             name: `${shortName} Dashboard`,
             layout_mode: 'per_model',
             widgets,
+            accepted_filters: acceptedFilters,
           };
         });
       setDashboards(composedDashboards);
@@ -694,6 +663,7 @@ const CDSWorkspace = ({ apiBase = '', onDashboardActiveChange }) => {
         generatedDashboards={generatedDashboards}
         modelAnalyses={modelAnalyses}
         onBackToCompose={() => setActiveStep(2)}
+        onUpdateDashboards={setGeneratedDashboards}
       />
     );
   }
@@ -787,6 +757,7 @@ const CDSWorkspace = ({ apiBase = '', onDashboardActiveChange }) => {
             modelAnalyses={modelAnalyses}
             acceptedKpiIdsByModel={acceptedKpiIdsByModel}
             acceptedChartIdsByModel={acceptedChartIdsByModel}
+            acceptedFilterIdsByModel={acceptedFilterIdsByModel}
             onToggleKpi={(mid, kpiId) => {
               setAcceptedKpiIdsByModel((prev) => {
                 const next = new Set(prev[mid] || []);
@@ -800,6 +771,53 @@ const CDSWorkspace = ({ apiBase = '', onDashboardActiveChange }) => {
                 const next = new Set(prev[mid] || []);
                 if (next.has(chId)) next.delete(chId);
                 else next.add(chId);
+                return { ...prev, [mid]: next };
+              });
+            }}
+            onToggleFilter={(mid, filterId) => {
+              setAcceptedFilterIdsByModel((prev) => {
+                const next = new Set(prev[mid] || []);
+                if (next.has(filterId)) next.delete(filterId);
+                else next.add(filterId);
+                return { ...prev, [mid]: next };
+              });
+            }}
+            onUpdateFilter={(mid, filterId, patch) => {
+              setModelAnalyses((prev) => ({
+                ...prev,
+                [mid]: {
+                  ...prev[mid],
+                  recommended_filters: (prev[mid]?.recommended_filters || []).map((f) =>
+                    f.filter_id === filterId ? { ...f, ...patch } : f,
+                  ),
+                },
+              }));
+            }}
+            onRemoveFilter={(mid, filterId) => {
+              setModelAnalyses((prev) => ({
+                ...prev,
+                [mid]: {
+                  ...prev[mid],
+                  recommended_filters: (prev[mid]?.recommended_filters || []).filter((f) => f.filter_id !== filterId),
+                },
+              }));
+              setAcceptedFilterIdsByModel((prev) => {
+                const next = new Set(prev[mid] || []);
+                next.delete(filterId);
+                return { ...prev, [mid]: next };
+              });
+            }}
+            onUndoRemoveFilter={(mid, restoredFilter) => {
+              setModelAnalyses((prev) => ({
+                ...prev,
+                [mid]: {
+                  ...prev[mid],
+                  recommended_filters: [...(prev[mid]?.recommended_filters || []), restoredFilter],
+                },
+              }));
+              setAcceptedFilterIdsByModel((prev) => {
+                const next = new Set(prev[mid] || []);
+                next.add(restoredFilter.filter_id);
                 return { ...prev, [mid]: next };
               });
             }}

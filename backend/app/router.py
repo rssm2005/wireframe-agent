@@ -18,6 +18,7 @@ from app.cds_parser import parse_cds_ddl
 TEMPLATES_DIR = Path(__file__).resolve().parent.parent / "templates"
 templates = Jinja2Templates(directory=str(TEMPLATES_DIR))
 
+
 router = APIRouter(tags=["SAP ADT CDS Explorer"])
 
 

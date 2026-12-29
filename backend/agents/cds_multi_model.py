@@ -7,6 +7,8 @@ Multi-CDS Model Intelligence Services:
 """
 
 from __future__ import annotations
+from datetime import datetime, timezone
+import json
 import logging
 from typing import Any, Dict, List, Optional, Set, Tuple
 import uuid
@@ -14,17 +16,64 @@ from pydantic import BaseModel, Field
 
 logger = logging.getLogger("cds_multi_model")
 
+from agents.blueprint_schema import (
+    DesignSystemTheme,
+    LayoutSpec,
+    build_field_registry_from_models,
+)
+from agents.blueprint_validator import (
+    build_widget_execution_contract,
+    normalize_global_filters,
+    score_blueprint_quality,
+    validate_sac_blueprint,
+)
+from agents.sac_story_construction import (
+    PageConfigurationSpec,
+    StoryInitializationSpec,
+    ThemeConfigurationSpec,
+    build_input_controls_spec,
+    build_model_selection_spec,
+    build_story_construction_plan,
+    build_story_objects_spec,
+    enrich_widget_tri_spec,
+    get_sac_property_capabilities,
+)
+from agents.business_naming import (
+    _validate_business_title,
+    build_deterministic_chart_title,
+    build_grounded_chart_insight,
+    contains_technical_token,
+    detect_business_domain,
+    enrich_chart_titles_with_llm,
+)
+from agents.calculated_measures import derive_calculated_measures
 from agents.cds_understanding import DataUnderstandingReport
-from agents.classifier import Additivity, ClassifiedModel, DimensionCategory
+from agents.classifier import Additivity, ClassifiedModel, ClassifiedRole, DimensionCategory
 from agents.kpi_recommender import KpiRecommendation
 from agents.kpi_scoring import CustomKpiInput, KPIDefinitionValidator
 from agents.sac_blueprint_generator import SACBlueprintGenerator
 from agents.wireframe_builder import DashboardFilterSpec, WireframeResponse
+from clients.llm_client import AIExecutionTraceEntry, generate_recommendation_with_meta
 from utils.sac_visualization_registry import (
+    DISALLOWED_OR_ALIAS_REMAPS,
     REGISTRY_VERSION as SAC_REGISTRY_VERSION,
     SAC_VERIFIED_WIDGETS,
+    get_capability_registry,
     resolve_sac_chart_type,
 )
+
+
+class VisualizationDecision(BaseModel):
+    recommendedWidget: str
+    businessQuestion: str
+    dimensions: List[str] = Field(default_factory=list)
+    measures: List[str] = Field(default_factory=list)
+    aggregation: Dict[str, str] = Field(default_factory=dict)
+    chartConfiguration: Dict[str, Any] = Field(default_factory=dict)
+    reasoning: str
+    alternativeVisualizations: List[str] = Field(default_factory=list)
+    sacCompatibility: str = "supported"
+    confidence: float = Field(default=0.9, ge=0.0, le=1.0)
 
 
 class ChartRecommendationItem(BaseModel):
@@ -38,6 +87,10 @@ class ChartRecommendationItem(BaseModel):
     dimensions: List[str] = Field(default_factory=list)
     aggregation: str = "SUM"
     title: str
+    businessTitle: str = ""
+    businessDescription: str = ""
+    technicalMeasureName: str = ""
+    technicalDimensionName: Optional[str] = None
     subtitle: str = ""
     analytical_question: str = ""
     business_purpose: str
@@ -50,10 +103,14 @@ class ChartRecommendationItem(BaseModel):
     legend_visible: bool = True
     legend_position: str = "top"
     suitability_score: float = 85.0
+    story_layer: str = "supporting"  # "primary" | "supporting"
+    col_span: int = 4                # 6 for primary row (2x6), 4 for supporting row (3x4)
     sac_compatible: bool = True
     sac_notes: str = ""
     was_remapped: bool = False
     is_custom: bool = False
+    selectionSource: str = "llm"  # llm | deterministic_fallback
+    visualizationDecision: Optional[VisualizationDecision] = None
 
 
 class CrossModelRelationship(BaseModel):
@@ -83,6 +140,7 @@ class UserDashboardConfig(BaseModel):
     description: str = ""
     layout_mode: str = "custom"        # "per_model" | "consolidated" | "custom"
     widgets: List[UserDashboardWidgetConfig] = Field(default_factory=list)
+    accepted_filters: List[Dict[str, Any]] = Field(default_factory=list)
 
 
 class ChartRecommendationService:
@@ -99,12 +157,19 @@ class ChartRecommendationService:
       every chart answers a distinct business question.
     """
 
+    def __init__(self):
+        self.last_execution_traces: List[AIExecutionTraceEntry] = []
+
     def recommend(
         self,
         model: ClassifiedModel,
         understanding: DataUnderstandingReport,
         max_charts: int = 6,
+        prepared_context: Optional[Dict[str, Any]] = None,
+        deadline_monotonic: Optional[float] = None,
     ) -> List[ChartRecommendationItem]:
+        self.last_execution_traces = []
+        chart_trace = AIExecutionTraceEntry(component_name="chart_recommendations", status="fallback")
         prof_dims = {d.technical_name: d for d in understanding.dimension_profiles}
         meas_candidates = [
             m for m in model.measures
@@ -115,242 +180,716 @@ class ChartRecommendationService:
         if not meas_candidates:
             return []
 
-        primary_meas = meas_candidates[0]
-        # Discover distinct secondary & volume/cost measures for analytical diversity
-        qty_meas = next((m for m in meas_candidates if m.semantic_type == "quantity"), None)
-        cost_meas = next((m for m in meas_candidates if "cost" in m.technical_name.lower() or "cost" in (m.label or "").lower()), None)
-        secondary_meas = qty_meas or cost_meas or (meas_candidates[1] if len(meas_candidates) > 1 else None)
+        meas_map = {m.technical_name: m for m in model.measures if not m.is_hidden}
+        dim_map = {d.technical_name: d for d in [*model.time_dimensions, *model.dimensions] if not d.is_hidden}
 
-        recs: List[ChartRecommendationItem] = []
-        seen_signatures: Set[Tuple[str, Tuple[str, ...]]] = set()
-        donut_used_for_measure: Set[str] = set()
+        def _is_meaningless_chart_dim(d_obj) -> bool:
+            if not d_obj:
+                return True
+            if d_obj.dimension_category in (DimensionCategory.DOCUMENT, DimensionCategory.CURRENCY_UNIT):
+                return True
+            low = d_obj.technical_name.lower()
+            if any(tok in low for tok in ("uuid", "guid", "documentitem", "billingdocument", "salesdocument", "purchaseorder")) and d_obj.is_key:
+                return True
+            dp = prof_dims.get(d_obj.technical_name)
+            if dp and d_obj.is_key and dp.uniqueness_ratio >= 0.9 and dp.cardinality >= 12:
+                return True
+            return False
 
-        def _add_chart(
-            raw_type: str,
-            measure: str,
-            dims: List[str],
-            title: str,
-            purpose: str,
-            score: float,
-            question: str = "",
-            comparison: str = "Category ranking",
-            agg: str = "SUM",
-            sec_meas: Optional[str] = None,
-            legend_pos: str = "top",
-            fmt: str = "compact_currency",
-        ):
-            sig = (measure, tuple(dims))
-            if sig in seen_signatures:
-                return
-            # Prevent duplicate donut charts on the exact same measure
-            if raw_type in ("donut", "pie"):
-                if measure in donut_used_for_measure:
-                    raw_type = "bar_column"
-                    comparison = "Ranked comparison"
+        # Try LLM Business Dashboard Designer first (strictly metadata-only: 0 data rows)
+        llm_recs: List[ChartRecommendationItem] = []
+        cap_reg = get_capability_registry()
+        try:
+            domain = detect_business_domain(model)
+            hierarchies = [
+                {"technical_name": f.technical_name, "label": f.label}
+                for f in model.fields if not f.is_hidden and f.role == ClassifiedRole.HIERARCHY
+            ]
+            calc_defs = [
+                {"name": cm.name, "formula": cm.formula, "output_data_type": cm.output_data_type, "output_unit_or_currency": cm.output_unit_or_currency}
+                for cm in derive_calculated_measures(model)
+            ]
+            meta_ctx = {
+                "model_id": model.model_id,
+                "display_name": model.display_name,
+                "business_context": domain,
+                "dashboard_objective": f"Executive analytical dashboard for {model.display_name}",
+                "time_coverage": understanding.time_coverage,
+                "comparison_feasibility": understanding.comparison_feasibility,
+                "hierarchies": hierarchies,
+                "calculated_measures": calc_defs,
+                "measures": [
+                    {
+                        "technical_name": m.technical_name,
+                        "label": m.label,
+                        "description": m.description or m.label,
+                        "data_type": m.data_type,
+                        "semantic_type": m.semantic_type,
+                        "additivity": m.additivity.value if m.additivity else "undetermined",
+                        "aggregation": m.aggregation or "SUM",
+                        "currency_or_unit": m.currency_field or m.unit_field or m.unit,
+                    }
+                    for m in model.measures if not m.is_hidden
+                ],
+                "dimensions": [
+                    {
+                        "technical_name": d.technical_name,
+                        "label": d.label,
+                        "description": d.description or d.label,
+                        "data_type": d.data_type,
+                        "category": d.dimension_category.value if d.dimension_category else "other",
+                        "is_key": d.is_key,
+                        "cardinality": prof_dims[d.technical_name].cardinality if d.technical_name in prof_dims else None,
+                        "uniqueness_ratio": prof_dims[d.technical_name].uniqueness_ratio if d.technical_name in prof_dims else None,
+                    }
+                    for d in [*model.time_dimensions, *model.dimensions] if not d.is_hidden
+                ],
+                "allowed_sac_chart_types": sorted(
+                    ct for ct in (cap_reg.get("implemented_ids") or SAC_VERIFIED_WIDGETS.keys())
+                    if ct != "table"
+                ),
+            }
+            sys_p = (
+                "You are a senior Business Intelligence Consultant and SAP Analytics Cloud Architect advising executives.\n"
+                "Core question before choosing ANY chart: 'If I were the business manager responsible for this process, "
+                "which charts would I absolutely need to monitor to understand performance, identify problems, and make better decisions?'\n"
+                f"Select up to 5 business-critical, non-redundant charts organized in a 2+3 business-first hierarchy "
+                "(recommend fewer if fewer genuinely useful insights exist; NEVER fabricate metrics, fields, or calculations):\n"
+                "- ROW 1 — 2 PRIMARY charts (highest business importance, decision value, and overall performance/risk).\n"
+                "- ROW 2 — 3 SUPPORTING charts that explain WHY the primary results occur (contributing factors, entity/product/org breakdowns, bottlenecks/exceptions). Do NOT repeat the primary chart.\n\n"
+                "Think in this order:\n"
+                "1. Infer the business process, operational risks, bottlenecks, and key decisions from sanitized metadata ONLY (0 data rows).\n"
+                "2. Prioritize relevant business categories ONLY where supported by actual fields: "
+                "(a) performance & target achievement, (b) historical trends & growth, (c) financial performance, "
+                "(d) operational efficiency, (e) delays/overdue items & bottlenecks, (f) customer/supplier/product performance, "
+                "(g) risk & exception monitoring, (h) geographic/organizational performance.\n"
+                "3. Select chart types strictly by the business question AND aim for a DIVERSE 5-chart visualization mix "
+                "when the CDS metadata supports it (avoid defaulting to mostly `bar_column`; target at most 2 charts of the same family):\n"
+                "   - (1) Time-series trend -> `line`, `area`, or `time_series` (requires a time dimension)\n"
+                "   - (2) Category comparison / ranking -> `bar_column` (low-cardinality or top-N categorical dimension)\n"
+                "   - (3) Part-to-whole composition (<=5 categories, non-time) -> `donut` or `pie`\n"
+                "   - (4) Multi-measure comparison -> `combination_column_line` or `stacked_bar_column` (compatible units/currencies)\n"
+                "   - (5) Advanced analytical relationship -> `scatterplot` (2 numeric measures, non-time dim), `heat_map` (2 categorical dims), "
+                "`waterfall` (sequential contributions), or `bullet` (actual vs target)\n"
+                "   - Do NOT force a chart type if the metadata does not support its required measures/dimensions.\n"
+                "   - NEVER use `scatterplot` on a time dimension or `donut`/`pie` on a time dimension or for rankings.\n"
+                "   - NEVER normalize independent monetary measures into a 100% stacked bar!\n"
+                "4. DASHBOARD-LEVEL REVIEW (evaluate all 5 charts collectively before returning):\n"
+                "   - Ensure the 5 charts answer 5 DISTINCT business questions using diverse chart types and diverse dimensions.\n"
+                "   - At most 2 charts from the same basic visualization family (e.g., comparison, trend, distribution, relationship) "
+                "unless metadata genuinely limits valid alternatives.\n"
+                "   - Never use `area` when fill implies misleading cumulation, or `waterfall` without sequential contributions.\n"
+                "5. STRICT TABLE EXCLUSION: NEVER recommend `table`, `scorecard`, or `reconciliation_table` inside the 5 analytical chart positions.\n"
+                "6. CUSTOMER-FACING DIMENSIONS: Prefer human-readable name/description dimensions (e.g., customer name, organization description, product description) over opaque technical IDs/codes whenever available in the metadata. NEVER use UUIDs or document numbers as primary chart dimensions.\n"
+                "7. Enforce compatible currencies and aggregations (never SUM non-additive measures, never mix incompatible currencies).\n"
+                "8. Write specific, executive-ready `businessTitle`s communicating the business question or insight "
+                "(e.g., 'Revenue Contribution by Product Category', 'Monthly Collection Performance', 'Customers with Highest Outstanding Receivables'). "
+                "Avoid generic titles like 'Sales by Category', 'Data Overview', or 'Amount Analysis'.\n"
+                "9. Return ONLY valid JSON: {\"business_process_summary\": ..., \"target_audience\": ..., \"charts\": [{"
+                "\"analytical_question\": ..., \"business_objective\": ..., \"businessTitle\": ..., \"businessDescription\": ..., "
+                "\"business_purpose\": ..., \"chart_type\": ..., \"measure\": ..., \"secondary_measure\": null|string, "
+                "\"dimensions\": [...], \"aggregation\": \"SUM\"|\"AVG\"|\"COUNT_DISTINCT\", "
+                "\"business_importance_score\": 0-100, \"business_justification\": ..., "
+                "\"story_layer\": \"primary\"|\"supporting\", \"selection_reason\": ..., "
+                "\"expected_insight\": ..., \"alternativeVisualizations\": [...]}]}."
+            )
+            llm_res = generate_recommendation_with_meta(
+                sys_p,
+                f"Sanitized CDS Metadata (0 data rows):\n{json.dumps(meta_ctx, indent=2)}",
+                deadline_monotonic=deadline_monotonic,
+            ) if deadline_monotonic is not None else generate_recommendation_with_meta(
+                sys_p,
+                f"Sanitized CDS Metadata (0 data rows):\n{json.dumps(meta_ctx, indent=2)}",
+            )
+            chart_trace.latency_ms = llm_res.latency_ms
+            chart_trace.attempts = llm_res.attempts
+            chart_trace.fallback_used = llm_res.fallback_used
+            chart_trace.skipped_due_to_circuit = bool(getattr(llm_res, "skipped_due_to_circuit", False))
+            chart_trace.error_category = llm_res.error_category
+            chart_trace.http_status = getattr(llm_res, "http_status", None)
+            chart_trace.input_tokens = llm_res.input_tokens
+            chart_trace.output_tokens = llm_res.output_tokens
+            chart_trace.stage_deadline_seconds = getattr(llm_res, "stage_deadline_seconds", None)
+            chart_trace.stage_elapsed_ms = float(getattr(llm_res, "stage_elapsed_ms", 0.0) or 0.0)
+            chart_trace.remaining_budget_ms = getattr(llm_res, "remaining_budget_ms", None)
+            chart_trace.semaphore_wait_ms = float(getattr(llm_res, "semaphore_wait_ms", 0.0) or 0.0)
+            chart_trace.provider_request_ms = float(getattr(llm_res, "provider_request_ms", 0.0) or 0.0)
+            chart_trace.retry_delay_ms = float(getattr(llm_res, "retry_delay_ms", 0.0) or 0.0)
+            chart_trace.provider_attempt_count = int(getattr(llm_res, "provider_attempt_count", 0) or 0)
+            if llm_res.skipped_due_to_circuit:
+                chart_trace.status = "skipped_circuit_open"
+            raw_txt = (llm_res.generated_text or "").strip() if llm_res.success else ""
+            raw_response_preview = raw_txt[:600] if raw_txt else None
+            if raw_txt.startswith("```json"):
+                raw_txt = raw_txt[7:]
+            elif raw_txt.startswith("```"):
+                raw_txt = raw_txt[3:]
+            if raw_txt.endswith("```"):
+                raw_txt = raw_txt[:-3]
+            try:
+                parsed = json.loads(raw_txt.strip()) if raw_txt.strip() else None
+            except json.JSONDecodeError as j_exc:
+                parsed = None
+                chart_trace.error_category = f"invalid_json:{j_exc.msg}"
+            raw_list = parsed.get("charts") if isinstance(parsed, dict) else None
+            if isinstance(raw_list, list):
+                llm_seen: Set[Tuple[str, Tuple[str, ...]]] = set()
+                llm_donut_used: Set[str] = set()
+                rejected_reasons: List[Dict[str, str]] = []
+                for item in raw_list:
+                    if not isinstance(item, dict):
+                        rejected_reasons.append({"title": "", "reason": "candidate_not_object"})
+                        continue
+                    cand_label = str(item.get("businessTitle") or item.get("title") or "").strip()
+                    m_id = str(item.get("measure") or "").strip()
+                    sec_id = str(item.get("secondary_measure") or "").strip() or None
+                    dims_list = [str(x).strip() for x in (item.get("dimensions") or []) if str(x).strip()]
+                    if m_id not in meas_map or not dims_list or any(d not in dim_map for d in dims_list):
+                        rejected_reasons.append({"title": cand_label, "reason": f"invalid_field_reference:{m_id}:{dims_list}"})
+                        continue
+                    if sec_id and sec_id not in meas_map:
+                        sec_id = None
+                    raw_type = str(item.get("chart_type") or "bar_column").strip()
+                    low_raw_type = raw_type.lower().replace("-", "_").replace(" ", "_")
+                    if low_raw_type == "table":
+                        rejected_reasons.append({"title": cand_label, "reason": "table_excluded_from_analytical_charts"})
+                        continue
+                    if low_raw_type not in SAC_VERIFIED_WIDGETS and low_raw_type not in DISALLOWED_OR_ALIAS_REMAPS:
+                        rejected_reasons.append({"title": cand_label, "reason": f"unsupported_chart_type:{raw_type}"})
+                        continue
+                    primary_d_obj = dim_map[dims_list[0]]
+                    if raw_type != "table" and _is_meaningless_chart_dim(primary_d_obj):
+                        rejected_reasons.append({"title": cand_label, "reason": f"meaningless_chart_dimension:{primary_d_obj.technical_name}"})
+                        continue
+                    m_obj = meas_map[m_id]
+                    agg = str(item.get("aggregation") or m_obj.aggregation or "SUM").upper()
+                    if agg == "SUM" and m_obj.additivity == Additivity.NON_ADDITIVE:
+                        rejected_reasons.append({"title": cand_label, "reason": f"non_additive_sum:{m_id}"})
+                        continue
+                    if low_raw_type in ("scatterplot", "bubble"):
+                        if not sec_id:
+                            rejected_reasons.append({"title": cand_label, "reason": "scatter_requires_two_measures"})
+                            continue
+                        if primary_d_obj.dimension_category == DimensionCategory.TIME:
+                            rejected_reasons.append({"title": cand_label, "reason": f"scatter_invalid_on_time_dimension:{primary_d_obj.technical_name}"})
+                            continue
+                    if low_raw_type in ("donut", "pie") and primary_d_obj.dimension_category == DimensionCategory.TIME:
+                        rejected_reasons.append({"title": cand_label, "reason": f"donut_invalid_on_time_dimension:{primary_d_obj.technical_name}"})
+                        continue
+                    if sec_id:
+                        sec_obj = meas_map[sec_id]
+                        compat = self._check_pair_currency_compatibility(m_obj, sec_obj, model)
+                        if compat is not None:
+                            rejected_reasons.append({"title": cand_label, "reason": compat})
+                            continue
+                    sig = (m_id, sec_id or "", tuple(dims_list))
+                    if sig in llm_seen:
+                        rejected_reasons.append({"title": cand_label, "reason": f"duplicate_signature:{m_id}:{sec_id or ''}:{dims_list}"})
+                        continue
+                    llm_seen.add(sig)
+                    dp_d = prof_dims.get(dims_list[0])
+                    if low_raw_type in ("stacked_bar_column", "stacked_bar", "stacked_column") and not sec_id and len(dims_list) < 2:
+                        # Single-measure, single-dimension stacked charts remap to bar_column (preserving business question)
+                        raw_type = "bar_column"
+                    elif raw_type in ("donut", "pie"):
+                        if m_id in llm_donut_used or (dp_d and dp_d.cardinality > 6):
+                            raw_type = "bar_column"
+                        else:
+                            llm_donut_used.add(m_id)
+                    has_time_dim = any(
+                        dim_map[d].dimension_category == DimensionCategory.TIME
+                        for d in dims_list
+                        if d in dim_map
+                    )
+                    resolved_type, was_remapped, reason = resolve_sac_chart_type(
+                        raw_type,
+                        has_time=has_time_dim,
+                        dim_count=len(dims_list),
+                        measure_count=2 if sec_id else 1,
+                        semantic_type=m_obj.semantic_type,
+                    )
+                    sac_def = SAC_VERIFIED_WIDGETS.get(resolved_type)
+                    if sac_def and (len(dims_list) < sac_def.min_dimensions or len(dims_list) > sac_def.max_dimensions):
+                        rejected_reasons.append({"title": cand_label, "reason": f"dimension_count_mismatch:{resolved_type}:{len(dims_list)}"})
+                        continue
+                    det_title, det_desc = build_deterministic_chart_title(
+                        m_obj, primary_d_obj, resolved_type, agg, meas_map.get(sec_id) if sec_id else None
+                    )
+                    cand_title = str(item.get("businessTitle") or "").strip()
+                    final_title = cand_title if _validate_business_title(cand_title, m_obj, primary_d_obj) else det_title
+                    cand_desc = str(item.get("businessDescription") or "").strip()
+                    final_desc = cand_desc if (cand_desc and not contains_technical_token(cand_desc)) else det_desc
+                    reasoning_txt = str(
+                        item.get("business_justification")
+                        or item.get("selection_reason")
+                        or item.get("reasoning")
+                        or item.get("analytical_question")
+                        or final_desc
+                    ).strip()
+                    raw_imp = item.get("business_importance_score")
+                    if raw_imp is None:
+                        raw_imp = item.get("score")
+                    conf_val = min(1.0, max(0.0, float(raw_imp or 90.0) / 100.0))
+                    vis_dec = VisualizationDecision(
+                        recommendedWidget=sac_def.sac_name if sac_def else resolved_type,
+                        businessQuestion=str(item.get("analytical_question") or final_desc),
+                        dimensions=dims_list,
+                        measures=[x for x in [m_id, sec_id] if x],
+                        aggregation={m_id: agg},
+                        chartConfiguration={"chartType": resolved_type},
+                        reasoning=reasoning_txt,
+                        alternativeVisualizations=[str(a) for a in (item.get("alternativeVisualizations") or [])],
+                        sacCompatibility="supported" if not was_remapped else "supported_with_limitations",
+                        confidence=round(conf_val, 2),
+                    )
+                    raw_layer = str(item.get("story_layer") or item.get("storyLayer") or "").strip().lower()
+                    norm_layer = "primary" if raw_layer == "primary" else ("supporting" if raw_layer in ("supporting", "secondary") else "")
+                    exp_insight = str(item.get("expected_insight") or "").strip()
+                    safe_insight = exp_insight if (exp_insight and not contains_technical_token(exp_insight)) else ""
+                    llm_recs.append(ChartRecommendationItem(
+                        chart_id=f"ch_{model.model_id.lower()}_{len(llm_recs) + 1}",
+                        source_model_id=model.model_id,
+                        source_model_name=model.display_name,
+                        chart_type=resolved_type,
+                        sac_display_name=sac_def.sac_name if sac_def else resolved_type,
+                        measure=m_id,
+                        secondary_measure=sec_id,
+                        dimensions=dims_list,
+                        aggregation=agg,
+                        title=final_title,
+                        businessTitle=final_title,
+                        businessDescription=final_desc,
+                        technicalMeasureName=m_id,
+                        technicalDimensionName=dims_list[0],
+                        analytical_question=str(item.get("analytical_question") or final_desc),
+                        business_purpose=str(item.get("business_objective") or item.get("business_purpose") or final_desc),
+                        business_interpretation=safe_insight or build_grounded_chart_insight(m_obj, primary_d_obj, understanding) or final_desc,
+                        suitability_score=round(float(raw_imp or (94.0 - len(llm_recs) * 2)), 1),
+                        story_layer=norm_layer or "supporting",
+                        sac_compatible=True,
+                        sac_notes=reason or (sac_def.notes if sac_def else "Verified native SAC widget."),
+                        was_remapped=was_remapped,
+                        selectionSource="llm",
+                        visualizationDecision=vis_dec,
+                    ))
+        except Exception as exc:
+            logger.warning("LLM chart designer error for %s: %s", model.model_id, exc)
+            chart_trace.error_category = f"parse_or_runtime_error:{type(exc).__name__}"
+            raw_response_preview = None
+
+        target_count = min(5, max_charts)
+        continuation_attempted = False
+        continuation_status = "not_needed"
+        continuation_error = None
+        continuation_candidates_count = 0
+        continuation_accepted_count = 0
+        # If Gemini returned some valid charts (< target_count), ask once for only the missing valid charts
+        # (even if 0 candidates were rejected — the model may simply have returned fewer than 5).
+        if 0 < len(llm_recs) < target_count and isinstance(raw_list, list):
+            continuation_attempted = True
+            needed = target_count - len(llm_recs)
+            existing_sigs = [(r.measure, r.dimensions) for r in llm_recs]
+            used_dims = {d for r in llm_recs for d in (r.dimensions or [])}
+            eligible_dims = sorted(
+                d_name for d_name, d_obj in dim_map.items()
+                if not _is_meaningless_chart_dim(d_obj)
+            )
+            unused_eligible_dims = [d for d in eligible_dims if d not in used_dims]
+            followup_msg = (
+                f"Model: {model.model_id} ({model.display_name}).\n"
+                f"Allowed measures: {sorted(meas_map.keys())}.\n"
+                f"Eligible dimensions (human-readable/non-key): {eligible_dims}.\n"
+                f"Preferred UNUSED eligible dimensions: {unused_eligible_dims}.\n"
+                f"Allowed chart types: {meta_ctx['allowed_sac_chart_types']}.\n"
+                f"Already selected ({len(llm_recs)}): {[r.title for r in llm_recs]} using pairs {existing_sigs}.\n"
+                f"Rejected issues to avoid: {rejected_reasons[-4:]}.\n"
+                f"Recommend {needed} more DISTINCT, non-table, business-critical analytical charts "
+                "(no donut/pie on time dimensions, no scatter on time dimensions, no duplicate measure+dimension pairs). "
+                "Return ONLY valid JSON with {\"charts\": [...]}."
+            )
+            try:
+                fu_res = generate_recommendation_with_meta(
+                    sys_p, followup_msg, deadline_monotonic=deadline_monotonic
+                ) if deadline_monotonic is not None else generate_recommendation_with_meta(sys_p, followup_msg)
+                chart_trace.attempts += int(fu_res.attempts or 0)
+                chart_trace.latency_ms = round(chart_trace.latency_ms + float(fu_res.latency_ms or 0.0), 1)
+                chart_trace.fallback_used = chart_trace.fallback_used or bool(fu_res.fallback_used)
+                if fu_res.input_tokens is not None:
+                    chart_trace.input_tokens = (chart_trace.input_tokens or 0) + fu_res.input_tokens
+                if fu_res.output_tokens is not None:
+                    chart_trace.output_tokens = (chart_trace.output_tokens or 0) + fu_res.output_tokens
+                if not (fu_res.success and fu_res.generated_text):
+                    continuation_status = "failed"
+                    continuation_error = fu_res.error_category or fu_res.error_summary or "llm_call_failed"
+                    fu_list = None
                 else:
-                    donut_used_for_measure.add(measure)
+                    fu_txt = fu_res.generated_text.strip()
+                    if fu_txt.startswith("```json"):
+                        fu_txt = fu_txt[7:]
+                    elif fu_txt.startswith("```"):
+                        fu_txt = fu_txt[3:]
+                    if fu_txt.endswith("```"):
+                        fu_txt = fu_txt[:-3]
+                    try:
+                        fu_parsed = json.loads(fu_txt.strip())
+                    except json.JSONDecodeError as j_exc:
+                        continuation_status = "json_error"
+                        continuation_error = f"invalid_json:{j_exc.msg}"
+                        fu_parsed = None
+                    fu_list = fu_parsed.get("charts") if isinstance(fu_parsed, dict) else None
+                if isinstance(fu_list, list):
+                    continuation_candidates_count = len(fu_list)
+                    for item in fu_list:
+                        if len(llm_recs) >= target_count or not isinstance(item, dict):
+                            break
+                        cand_label = str(item.get("businessTitle") or item.get("title") or "").strip()
+                        m_id = str(item.get("measure") or "").strip()
+                        sec_id = str(item.get("secondary_measure") or "").strip() or None
+                        dims_list = [str(x).strip() for x in (item.get("dimensions") or []) if str(x).strip()]
+                        if m_id not in meas_map or not dims_list or any(d not in dim_map for d in dims_list):
+                            rejected_reasons.append({"title": cand_label, "reason": f"continuation_invalid_field_reference:{m_id}:{dims_list}"})
+                            continue
+                        if sec_id and sec_id not in meas_map:
+                            sec_id = None
+                        raw_type = str(item.get("chart_type") or "bar_column").strip()
+                        low_raw_type = raw_type.lower().replace("-", "_").replace(" ", "_")
+                        if low_raw_type == "table":
+                            rejected_reasons.append({"title": cand_label, "reason": "continuation_table_excluded"})
+                            continue
+                        if low_raw_type not in SAC_VERIFIED_WIDGETS and low_raw_type not in DISALLOWED_OR_ALIAS_REMAPS:
+                            rejected_reasons.append({"title": cand_label, "reason": f"continuation_unsupported_chart_type:{raw_type}"})
+                            continue
+                        primary_d_obj = dim_map[dims_list[0]]
+                        if _is_meaningless_chart_dim(primary_d_obj):
+                            rejected_reasons.append({"title": cand_label, "reason": f"continuation_meaningless_dimension:{primary_d_obj.technical_name}"})
+                            continue
+                        if low_raw_type in ("scatterplot", "bubble") and (not sec_id or primary_d_obj.dimension_category == DimensionCategory.TIME):
+                            rejected_reasons.append({"title": cand_label, "reason": "continuation_invalid_scatter"})
+                            continue
+                        if low_raw_type in ("donut", "pie") and primary_d_obj.dimension_category == DimensionCategory.TIME:
+                            rejected_reasons.append({"title": cand_label, "reason": "continuation_donut_on_time_dimension"})
+                            continue
+                        m_obj = meas_map[m_id]
+                        if sec_id:
+                            sec_obj = meas_map[sec_id]
+                            compat = self._check_pair_currency_compatibility(m_obj, sec_obj, model)
+                            if compat is not None:
+                                rejected_reasons.append({"title": cand_label, "reason": f"continuation_{compat}"})
+                                continue
+                        agg = str(item.get("aggregation") or m_obj.aggregation or "SUM").upper()
+                        if agg == "SUM" and m_obj.additivity == Additivity.NON_ADDITIVE:
+                            rejected_reasons.append({"title": cand_label, "reason": f"continuation_non_additive_sum:{m_id}"})
+                            continue
+                        sig = (m_id, sec_id or "", tuple(dims_list))
+                        if sig in llm_seen:
+                            rejected_reasons.append({"title": cand_label, "reason": f"continuation_duplicate_signature:{m_id}:{sec_id or ''}:{dims_list}"})
+                            continue
+                        llm_seen.add(sig)
+                        if low_raw_type in ("stacked_bar_column", "stacked_bar", "stacked_column") and not sec_id and len(dims_list) < 2:
+                            raw_type = "bar_column"
+                        has_time_dim = any(
+                            dim_map[d].dimension_category == DimensionCategory.TIME
+                            for d in dims_list
+                            if d in dim_map
+                        )
+                        resolved_type, was_remapped, reason = resolve_sac_chart_type(
+                            raw_type,
+                            has_time=has_time_dim,
+                            dim_count=len(dims_list),
+                            measure_count=2 if sec_id else 1,
+                            semantic_type=m_obj.semantic_type,
+                        )
+                        sac_def = SAC_VERIFIED_WIDGETS.get(resolved_type)
+                        det_title, det_desc = build_deterministic_chart_title(m_obj, primary_d_obj, resolved_type, agg, meas_map.get(sec_id) if sec_id else None)
+                        cand_title = str(item.get("businessTitle") or "").strip()
+                        final_title = cand_title if _validate_business_title(cand_title, m_obj, primary_d_obj) else det_title
+                        cand_desc = str(item.get("businessDescription") or "").strip()
+                        final_desc = cand_desc if (cand_desc and not contains_technical_token(cand_desc)) else det_desc
+                        llm_recs.append(ChartRecommendationItem(
+                            chart_id=f"ch_{model.model_id.lower()}_{len(llm_recs) + 1}",
+                            source_model_id=model.model_id,
+                            source_model_name=model.display_name,
+                            chart_type=resolved_type,
+                            sac_display_name=sac_def.sac_name if sac_def else resolved_type,
+                            measure=m_id,
+                            secondary_measure=sec_id,
+                            dimensions=dims_list,
+                            aggregation=agg,
+                            title=final_title,
+                            businessTitle=final_title,
+                            businessDescription=final_desc,
+                            technicalMeasureName=m_id,
+                            technicalDimensionName=dims_list[0],
+                            analytical_question=str(item.get("analytical_question") or final_desc),
+                            business_purpose=str(item.get("business_objective") or item.get("business_purpose") or final_desc),
+                            business_interpretation=build_grounded_chart_insight(m_obj, primary_d_obj, understanding) or final_desc,
+                            suitability_score=round(float(item.get("business_importance_score") or item.get("score") or 88.0), 1),
+                            sac_compatible=True,
+                            sac_notes=reason or (sac_def.notes if sac_def else "Verified native SAC widget."),
+                            was_remapped=was_remapped,
+                            selectionSource="llm",
+                        ))
+                        continuation_accepted_count += 1
+                    continuation_status = "success" if continuation_accepted_count > 0 else "no_new_valid_candidates"
+            except Exception as exc:
+                continuation_status = "error"
+                continuation_error = f"{type(exc).__name__}: {exc}"
+                logger.warning("LLM chart continuation failed for %s (%s)", model.model_id, exc)
 
-            seen_signatures.add(sig)
-            resolved_type, was_remapped, reason = resolve_sac_chart_type(raw_type)
-            sac_def = SAC_VERIFIED_WIDGETS.get(resolved_type)
-            recs.append(ChartRecommendationItem(
-                chart_id=f"ch_{model.model_id.lower()}_{len(recs) + 1}",
-                source_model_id=model.model_id,
-                source_model_name=model.display_name,
-                chart_type=resolved_type,
-                sac_display_name=sac_def.sac_name if sac_def else resolved_type,
-                measure=measure,
-                secondary_measure=sec_meas,
-                dimensions=dims,
-                aggregation=agg,
-                title=title,
-                subtitle=f"{model.display_name.split('(')[0].strip()}",
-                analytical_question=question or purpose,
-                business_purpose=purpose,
-                business_interpretation=purpose,
-                comparison_logic=comparison,
-                sorting="ASC" if any("month" in d.lower() or "quarter" in d.lower() for d in dims) else "DESC",
-                axis_labels={"x": dims[0] if dims else "", "y": measure},
-                number_format=fmt,
-                tooltip_fields=[*dims, measure] + ([sec_meas] if sec_meas else []),
-                legend_visible=bool(sec_meas or resolved_type in ("donut", "pie", "combination_column_line", "stacked_bar_column")),
-                legend_position="right" if resolved_type in ("donut", "pie") else legend_pos,
-                suitability_score=round(score, 1),
-                sac_compatible=True,
-                sac_notes=reason or (sac_def.notes if sac_def else "Verified native SAC widget."),
-                was_remapped=was_remapped,
-            ))
+        # Strictly Gemini-only chart selection: never invent or supplement charts deterministically.
+        final_llm = self._prioritize_and_assign_story_layers(llm_recs, model, understanding, max_charts=target_count) if llm_recs else []
+        raw_total = (len(raw_list) if isinstance(raw_list, list) else 0) + continuation_candidates_count
+        rej_list = rejected_reasons if isinstance(raw_list, list) else []
 
-        # 1. Temporal Trend (Column or Combo Column+Line if distinct secondary measure exists)
-        ym_dim = next(
-            (d for d in model.time_dimensions if "month" in d.technical_name.lower() or "yearmonth" in d.technical_name.lower()),
-            model.time_dimensions[0] if model.time_dimensions else None,
-        )
-        if ym_dim:
-            if secondary_meas and secondary_meas.technical_name != primary_meas.technical_name and secondary_meas.semantic_type != primary_meas.semantic_type:
-                _add_chart(
-                    "combination_column_line",
-                    primary_meas.technical_name,
-                    [ym_dim.technical_name],
-                    f"{primary_meas.label} & {secondary_meas.label} Trend",
-                    "Compares top-line value against volume/operational momentum over time.",
-                    95.0,
-                    question=f"How do {primary_meas.label} and {secondary_meas.label} evolve month over month?",
-                    comparison="Period-over-period dual-axis trend",
-                    sec_meas=secondary_meas.technical_name,
+        if final_llm:
+            chart_trace.provider = llm_res.provider
+            chart_trace.model = llm_res.model
+            chart_trace.status = "success"
+            diag_state = "complete" if len(final_llm) >= target_count else "insufficient_valid_recommendations"
+            shortfall_msg = (
+                None
+                if len(final_llm) >= target_count
+                else f"Only {len(final_llm)} of {target_count} requested Gemini chart recommendations passed validation."
+            )
+        else:
+            err_cat = chart_trace.error_category or "unknown"
+            http_info = f" HTTP {getattr(llm_res, 'http_status', None)}" if getattr(llm_res, "http_status", None) else ""
+            err_sum = f" ({llm_res.error_summary})" if getattr(llm_res, "error_summary", None) else ""
+            if getattr(llm_res, "skipped_due_to_circuit", False):
+                chart_trace.status = "skipped_circuit_open"
+                diag_state = "skipped_circuit_open"
+                shortfall_msg = (
+                    f"Chart LLM call skipped because circuit breaker is open ({err_cat}{http_info}){err_sum}; "
+                    "no chart HTTP request was attempted."
                 )
+            elif err_cat.startswith("invalid_json"):
+                chart_trace.status = "fallback"
+                diag_state = "invalid_json"
+                shortfall_msg = f"LLM chart response was invalid JSON ({err_cat}); deterministic chart invention is disabled."
+            elif err_cat.startswith("parse_or_runtime_error"):
+                chart_trace.status = "fallback"
+                diag_state = "invalid_json_or_runtime_error"
+                shortfall_msg = f"LLM chart response failed to parse/validate ({err_cat}); deterministic chart invention is disabled."
+            elif raw_total == 0:
+                chart_trace.status = "fallback"
+                diag_state = "llm_request_failed"
+                shortfall_msg = f"LLM chart request failed or returned 0 charts ({err_cat}{http_info}){err_sum}; deterministic chart invention is disabled."
             else:
-                _add_chart(
-                    "bar_column",
-                    primary_meas.technical_name,
-                    [ym_dim.technical_name],
-                    f"Monthly {primary_meas.label} Trend",
-                    "Highlights monthly progression, seasonality peaks, and period-over-period shifts.",
-                    94.0,
-                    question=f"How is {primary_meas.label} trending across months?",
-                    comparison="Period-over-period trend with average line",
-                )
+                chart_trace.status = "fallback"
+                diag_state = "all_candidates_rejected"
+                shortfall_msg = f"All {raw_total} Gemini chart candidates were rejected by validation; deterministic chart invention is disabled."
 
-        # 2. Best single proportional share dimension (EXACTLY ONE donut chart!)
-        channel_or_seg = next(
-            (
-                d for d in model.dimensions
-                if not d.is_hidden
-                and d.technical_name in prof_dims
-                and 2 <= prof_dims[d.technical_name].cardinality <= 4
-                and any(k in d.technical_name.lower() for k in ("channel", "segment", "group", "type"))
-            ),
-            None,
+        self.last_execution_traces = [chart_trace]
+        diversity_summary = self.compute_chart_diversity_score(final_llm)
+        self.last_rejection_diagnostics = {
+            "state": diag_state,
+            "error_category": chart_trace.error_category,
+            "http_status": getattr(llm_res, "http_status", None),
+            "error_summary": getattr(llm_res, "error_summary", None),
+            "skipped_due_to_circuit": bool(getattr(llm_res, "skipped_due_to_circuit", False)),
+            "provider": getattr(llm_res, "provider", None),
+            "model": getattr(llm_res, "model", None),
+            "raw_response_preview": locals().get("raw_response_preview"),
+            "continuation_attempted": continuation_attempted,
+            "continuation_status": continuation_status,
+            "continuation_error": continuation_error,
+            "continuation_candidates_count": continuation_candidates_count,
+            "continuation_accepted_count": continuation_accepted_count,
+            "diversity": diversity_summary,
+            "total_candidates": raw_total,
+            "accepted_count": len(llm_recs),
+            "supplemented_count": 0,
+            "rejected_count": len(rej_list),
+            "rejected_reasons": rej_list,
+            "final_count": len(final_llm),
+            "message": shortfall_msg,
+        }
+        return final_llm
+
+    @staticmethod
+    def _check_pair_currency_compatibility(m_obj, sec_obj, model: ClassifiedModel) -> Optional[str]:
+        """Reuse FormulaEngine.validate_measure_compatibility to enforce currency compatibility
+        for multi-measure charts (combo, scatter, bubble, stacked) across both initial and continuation loops.
+        Returns a rejection reason string if incompatible, else None.
+        """
+        from agents.calculated_measures import FormulaEngine
+        if m_obj.semantic_type != "currency" or sec_obj.semantic_type != "currency":
+            return None
+        compat = FormulaEngine.validate_measure_compatibility(
+            f"SUM({m_obj.technical_name}) + SUM({sec_obj.technical_name})",
+            model,
         )
-        if channel_or_seg:
-            _add_chart(
-                "donut",
-                primary_meas.technical_name,
-                [channel_or_seg.technical_name],
-                f"{primary_meas.label} Mix by {channel_or_seg.label}",
-                f"Reveals proportional share across {channel_or_seg.label} categories.",
-                91.0,
-                question=f"What share of {primary_meas.label} comes from each {channel_or_seg.label}?",
-                comparison="Share of total (%)",
-                legend_pos="right",
-            )
+        if compat.get("validationStatus") == "invalid":
+            m_curr = (m_obj.unit or m_obj.currency_field or "unknown").upper()
+            s_curr = (sec_obj.unit or sec_obj.currency_field or "unknown").upper()
+            return f"incompatible_currencies:{m_curr}!={s_curr}"
+        return None
 
-        # 3. Ranked Organizational / Regional / Account Breakdown (HORIZONTAL BAR — never donut!)
-        org_or_geo = next(
-            (
-                d for d in model.dimensions
-                if not d.is_hidden
-                and d.technical_name in prof_dims
-                and prof_dims[d.technical_name].breakdown_suitable
-                and d != channel_or_seg
-                and d.dimension_category in (DimensionCategory.ORGANIZATION, DimensionCategory.GEOGRAPHY, DimensionCategory.PARTNER)
-            ),
-            None,
-        )
-        if org_or_geo:
-            _add_chart(
-                "bar_column",
-                primary_meas.technical_name,
-                [org_or_geo.technical_name],
-                f"{primary_meas.label} Ranking by {org_or_geo.label}",
-                f"Ranks {org_or_geo.label} performance to identify top contributors and laggards.",
-                92.0,
-                question=f"Which {org_or_geo.label} generates the highest {primary_meas.label}?",
-                comparison="Ranked horizontal comparison",
-            )
+    @staticmethod
+    def _chart_family(chart_type: str) -> str:
+        t = (chart_type or "").strip().lower()
+        if t in ("line", "area", "stacked_area", "time_series"):
+            return "trend"
+        if t in ("donut", "pie"):
+            return "distribution"
+        if t in ("combination_column_line", "combination_stacked_column_line"):
+            return "multi_measure"
+        if t in ("scatterplot", "bubble", "heat_map", "waterfall"):
+            return "relationship"
+        if t in ("bar_column", "stacked_bar_column", "bullet"):
+            return "comparison"
+        return "other"
 
-        # 4. Product / Category Secondary Measure Analysis (avoids repeating primary_meas!)
-        prod_dim = next(
-            (
-                d for d in model.dimensions
-                if not d.is_hidden
-                and d.technical_name in prof_dims
-                and prof_dims[d.technical_name].breakdown_suitable
-                and d.dimension_category == DimensionCategory.PRODUCT
-            ),
-            None,
-        )
-        alt_meas = cost_meas or qty_meas or primary_meas
-        if prod_dim and alt_meas:
-            _add_chart(
-                "bar_column",
-                alt_meas.technical_name,
-                [prod_dim.technical_name],
-                f"{alt_meas.label} by {prod_dim.label}",
-                f"Analyzes {alt_meas.label} distribution across product lines.",
-                89.0,
-                question=f"Which {prod_dim.label} drives {alt_meas.label}?",
-                comparison="Product ranking",
-                fmt="number" if alt_meas.semantic_type == "quantity" else "compact_currency",
-            )
+    @classmethod
+    def compute_chart_diversity_score(cls, charts: List[ChartRecommendationItem]) -> Dict[str, Any]:
+        """Compute deterministic 0-100 diversity score penalizing repeated types, families, and pairs."""
+        if not charts:
+            return {
+                "score": 0.0,
+                "unique_types": 0,
+                "unique_families": 0,
+                "type_counts": {},
+                "family_counts": {},
+                "repeated_types": {},
+                "duplicate_pairs": 0,
+            }
+        type_counts: Dict[str, int] = {}
+        family_counts: Dict[str, int] = {}
+        pair_counts: Dict[Tuple[str, Tuple[str, ...]], int] = {}
+        for c in charts:
+            ct = (c.chart_type or "").lower()
+            fam = cls._chart_family(ct)
+            type_counts[ct] = type_counts.get(ct, 0) + 1
+            family_counts[fam] = family_counts.get(fam, 0) + 1
+            pk = (c.measure, tuple(c.dimensions or []))
+            pair_counts[pk] = pair_counts.get(pk, 0) + 1
 
-        # 5. Quarterly trajectory line if quarter dimension exists
-        qtr_dim = next((d for d in model.time_dimensions if "quarter" in d.technical_name.lower()), None)
-        if qtr_dim and len(recs) < max_charts - 1:
-            _add_chart(
-                "line",
-                primary_meas.technical_name,
-                [qtr_dim.technical_name],
-                f"Quarterly {primary_meas.label} Trajectory",
-                "Summarizes quarter-over-quarter momentum.",
-                87.0,
-                question=f"How does {primary_meas.label} compare across fiscal quarters?",
-                comparison="Quarter-over-quarter line",
-            )
+        repeated_types = {k: v for k, v in type_counts.items() if v > 1}
+        duplicate_pairs = sum(v - 1 for v in pair_counts.values() if v > 1)
+        excess_family = sum(max(0, v - 2) for v in family_counts.values())
+        excess_types = sum(v - 1 for v in type_counts.values() if v > 1)
 
-        # 6. First-class Analytical / Reconciliation Table
-        if len(recs) < max_charts:
-            table_dims = [d.technical_name for d in model.dimensions if not d.is_hidden and d.dimension_category != DimensionCategory.DOCUMENT][:3]
-            if table_dims:
-                _add_chart(
-                    "table",
-                    primary_meas.technical_name,
-                    table_dims,
-                    f"{model.display_name.split('(')[0].strip()} — Detail Summary",
-                    "Provides finance-grade granular sorting and exact multi-measure reconciliation.",
-                    84.0,
-                    question="What are the exact underlying values by key business dimensions?",
-                    comparison="Exact reconciliation",
-                    sec_meas=secondary_meas.technical_name if secondary_meas and secondary_meas.technical_name != primary_meas.technical_name else None,
-                )
+        score = 100.0
+        score -= excess_types * 15.0
+        score -= excess_family * 15.0
+        score -= duplicate_pairs * 25.0
+        # Small bonus when >= 4 unique families are represented
+        if len(family_counts) >= 4:
+            score = min(100.0, score + 5.0)
+        score = round(max(0.0, min(100.0, score)), 1)
+        return {
+            "score": score,
+            "unique_types": len(type_counts),
+            "unique_families": len(family_counts),
+            "type_counts": type_counts,
+            "family_counts": family_counts,
+            "repeated_types": repeated_types,
+            "duplicate_pairs": duplicate_pairs,
+        }
 
-        # 7. Guarantee at least 4 charts per model/dashboard using remaining dimensions & measures
-        fallback_dims = [
-            d for d in model.dimensions
-            if not d.is_hidden and d.dimension_category != DimensionCategory.TIME
-        ] + [d for d in model.time_dimensions if not d.is_hidden]
-        fallback_types = ["bar_column", "donut", "line", "stacked_bar_column"]
-        t_idx = 0
-        for d in fallback_dims:
-            if len(recs) >= 4 or len(recs) >= max_charts:
-                break
-            for m in meas_candidates:
-                if len(recs) >= 4 or len(recs) >= max_charts:
+    def _prioritize_and_assign_story_layers(
+        self,
+        recs: List[ChartRecommendationItem],
+        model: ClassifiedModel,
+        understanding: DataUnderstandingReport,
+        max_charts: int = 5,
+    ) -> List[ChartRecommendationItem]:
+        """
+        Deterministically score, deduplicate, and assign storytelling rows:
+        - Row 1 (Primary Performance): top 2 non-redundant charts (col_span = 6)
+        - Row 2 (Supporting Analysis): next 3 complementary charts (col_span = 4)
+        """
+        meas_map = {m.technical_name: m for m in model.measures}
+        dim_map = {d.technical_name: d for d in [*model.time_dimensions, *model.dimensions]}
+        prof_dims = {d.technical_name: d for d in understanding.dimension_profiles}
+
+        scored: List[Tuple[float, ChartRecommendationItem]] = []
+        seen_dims: Set[str] = set()
+        for r in recs:
+            if (r.chart_type or "").lower() == "table":
+                continue
+            m_obj = meas_map.get(r.measure)
+            d_key = (r.dimensions or [""])[0]
+            d_obj = dim_map.get(d_key)
+            dp = prof_dims.get(d_key)
+
+            # Deterministic 100-pt rubric
+            score = 0.0
+            # 1. Measure quality & additivity (25 pts)
+            if m_obj:
+                score += 25.0 if (m_obj.kpi_suitable and m_obj.additivity == Additivity.ADDITIVE) else 15.0
+            # 2. Dimension quality & cardinality (25 pts)
+            if d_obj:
+                if d_obj.dimension_category == DimensionCategory.TIME:
+                    score += 25.0
+                elif d_obj.dimension_category in (DimensionCategory.ORGANIZATION, DimensionCategory.PARTNER, DimensionCategory.PRODUCT, DimensionCategory.GEOGRAPHY):
+                    score += 23.0 if (dp and dp.breakdown_suitable) else 18.0
+                else:
+                    score += 14.0
+            # 3. Analytical question & visualization suitability (25 pts)
+            has_q = bool(r.analytical_question and len(r.analytical_question) > 12)
+            score += 15.0 if has_q else 8.0
+            if d_obj and d_obj.dimension_category == DimensionCategory.TIME and r.chart_type in ("line", "combination_column_line", "bar_column"):
+                score += 10.0
+            elif r.chart_type in ("bar_column", "donut", "table", "stacked_bar_column"):
+                score += 8.0
+            # 4. Non-redundancy & LLM confidence alignment (25 pts)
+            score += 15.0 if d_key not in seen_dims else 4.0
+            seen_dims.add(d_key)
+            score += min(10.0, max(0.0, (r.suitability_score or 80.0) / 10.0))
+
+            r.suitability_score = round(min(99.0, score), 1)
+            scored.append((r.suitability_score, r))
+
+        scored.sort(key=lambda x: x[0], reverse=True)
+        # 3-pass diversity-aware selection:
+        #   Pass 1: Prefer unique chart_type (max 1 per type)
+        #   Pass 2: Allow up to 2 per chart_type if fewer than max_charts selected
+        #   Pass 3: Relax cap only when insufficient valid alternatives exist
+        selected: List[ChartRecommendationItem] = []
+        selected_ids: Set[int] = set()
+        type_counts: Dict[str, int] = {}
+        family_counts: Dict[str, int] = {}
+        pair_counts: Dict[Tuple[str, str, Tuple[str, ...]], int] = {}
+
+        for max_per_type in (1, 2, max_charts):
+            while len(selected) < max_charts:
+                best_pos = None
+                best_adj = -1e9
+                for pos, (base_sc, item) in enumerate(scored):
+                    if pos in selected_ids:
+                        continue
+                    ct = (item.chart_type or "").lower()
+                    fam = self._chart_family(ct)
+                    if type_counts.get(ct, 0) >= max_per_type:
+                        continue
+                    pk = (item.measure, item.secondary_measure or "", tuple(item.dimensions or []))
+                    fam_adj = 12.0 if family_counts.get(fam, 0) == 0 else (-6.0 if family_counts.get(fam, 0) == 1 else -18.0)
+                    pair_adj = -25.0 * pair_counts.get(pk, 0)
+                    adj = base_sc + fam_adj + pair_adj
+                    if adj > best_adj:
+                        best_adj = adj
+                        best_pos = pos
+                if best_pos is None:
                     break
-                if (m.technical_name, (d.technical_name,)) in seen_signatures:
-                    continue
-                ctype = fallback_types[t_idx % len(fallback_types)]
-                t_idx += 1
-                _add_chart(
-                    ctype,
-                    m.technical_name,
-                    [d.technical_name],
-                    f"{m.label} by {d.label}",
-                    f"Breaks down {m.label} across {d.label} for comparative insight.",
-                    82.0 - len(recs),
-                    question=f"How does {m.label} vary by {d.label}?",
-                    comparison="Dimensional breakdown",
-                )
+                _, chosen = scored[best_pos]
+                selected_ids.add(best_pos)
+                ct = (chosen.chart_type or "").lower()
+                fam = self._chart_family(ct)
+                pk = (chosen.measure, chosen.secondary_measure or "", tuple(chosen.dimensions or []))
+                type_counts[ct] = type_counts.get(ct, 0) + 1
+                family_counts[fam] = family_counts.get(fam, 0) + 1
+                pair_counts[pk] = pair_counts.get(pk, 0) + 1
+                selected.append(chosen)
 
-        recs.sort(key=lambda r: r.suitability_score, reverse=True)
-        logger.info(
-            "ChartRecommendationService model=%s recommended=%d donuts=%d types=%s",
-            model.model_id,
-            len(recs),
-            sum(1 for r in recs if r.chart_type in ("donut", "pie")),
-            [r.chart_type for r in recs],
-        )
-        return recs[:max_charts]
+        for idx, item in enumerate(selected):
+            if idx < 2:
+                item.story_layer = "primary"
+                item.col_span = 6
+            else:
+                item.story_layer = "supporting"
+                item.col_span = 4
+        return selected
 
     def validate_custom_chart(
         self,
@@ -384,6 +923,16 @@ class ChartRecommendationService:
             if len(dimensions) > sac_def.max_dimensions:
                 errors.append(f"{sac_def.sac_name} supports at most {sac_def.max_dimensions} dimension(s).")
 
+        m_obj = meas_map.get(measure)
+        d_obj = dim_map.get(dimensions[0]) if dimensions else None
+        sec_obj = meas_map.get(secondary_measure) if secondary_measure else None
+        clean_title = title.strip()
+        clean_desc = "User-configured custom SAC chart."
+        if m_obj and (not clean_title or contains_technical_token(clean_title, [measure, *(dimensions or [])])):
+            clean_title, clean_desc = build_deterministic_chart_title(
+                m_obj, d_obj, resolved_type, aggregation.upper(), sec_obj
+            )
+
         item = ChartRecommendationItem(
             chart_id=f"custom_ch_{uuid.uuid4().hex[:8]}",
             source_model_id=model.model_id,
@@ -394,9 +943,13 @@ class ChartRecommendationService:
             secondary_measure=secondary_measure or None,
             dimensions=dimensions,
             aggregation=aggregation.upper(),
-            title=title.strip() or f"{measure} by {', '.join(dimensions)}",
+            title=clean_title or f"{measure} by {', '.join(dimensions)}",
+            businessTitle=clean_title,
+            businessDescription=clean_desc,
+            technicalMeasureName=measure,
+            technicalDimensionName=dimensions[0] if dimensions else None,
             subtitle=model.model_id,
-            business_purpose="User-configured custom SAC chart.",
+            business_purpose=clean_desc,
             legend_visible=bool(secondary_measure or resolved_type in ("donut", "pie", "combination_column_line", "stacked_bar_column")),
             suitability_score=92.0 if not errors else 40.0,
             sac_compatible=True,
@@ -532,6 +1085,7 @@ class MultiDashboardGenerator:
             chart_widgets = [w for w in dash.widgets if w.kind == "chart" and w.chart]
 
             validated_kpis: List[KpiRecommendation] = []
+            calc_measures_by_kpi_id: Dict[str, Any] = {}
             for kw in kpi_widgets:
                 m = models_by_id[kw.source_model_id]
                 k_dict = kw.kpi
@@ -547,12 +1101,16 @@ class MultiDashboardGenerator:
                         dimensions=k_dict.get("suitable_dimensions") or [],
                         unit=k_dict.get("unit"),
                         currency_field=k_dict.get("currency_field"),
+                        format_hint=k_dict.get("format_hint", "number"),
                     ),
                     m,
                 )
                 if not chk.is_valid:
                     raise ValueError(f"KPI '{k_dict.get('kpi_name')}' on '{dash.name}' failed validation: {'; '.join(chk.errors)}")
-                validated_kpis.append(KpiRecommendation(**k_dict))
+                k_obj = KpiRecommendation(**k_dict)
+                validated_kpis.append(k_obj)
+                if chk.calculated_measure is not None:
+                    calc_measures_by_kpi_id[k_obj.kpi_id] = chk.calculated_measure.model_dump()
 
             # Build per-dashboard wireframe & accurate SAC blueprint reflecting ONLY the user's selected widgets
             primary_model = models_by_id[source_ids[0]]
@@ -584,6 +1142,7 @@ class MultiDashboardGenerator:
                             "selectedDimensions": k.suitable_dimensions,
                             "aggregationMethod": k.aggregation,
                             "formula": k.formula,
+                            "calculatedMeasure": calc_measures_by_kpi_id.get(k.kpi_id),
                             "currency": k.currency_field or k.unit,
                             "unit": k.unit or k.unit_field,
                             "decimalPrecision": 2,
@@ -596,6 +1155,33 @@ class MultiDashboardGenerator:
                             "colors": ["#1769C2", "#13865C", "#D04452", "#718096"],
                         },
                         "style": SACBlueprintGenerator._kpi_style(),
+                        "kpiConfig": {
+                            "kpiCategory": "percentage" if k.format_hint == "percent" else ("currency" if k.format_hint == "currency" else ("count" if k.aggregation in ("COUNT", "COUNT_DISTINCT") else "absolute")),
+                            "prefix": "",
+                            "suffix": "%" if k.format_hint == "percent" else "",
+                            "conditionalFormatting": {"positiveColor": "#13865C", "negativeColor": "#D04452", "neutralColor": "#718096"},
+                            "thresholds": [],
+                            "comparison": {
+                                "available": bool(k.intelligence_decision and k.intelligence_decision.comparison_meaningful),
+                                "comparisonMeasure": k.intelligence_decision.comparison_metric if k.intelligence_decision else None,
+                            },
+                            "target": None,
+                            "variance": {"available": False},
+                            "businessDirection": k.intelligence_decision.business_direction if k.intelligence_decision else "unclassified",
+                            "trendRepresentation": k.intelligence_decision.trend_representation if k.intelligence_decision else "arrow_with_pct",
+                            "semanticColorRule": k.intelligence_decision.semantic_color_rule if k.intelligence_decision else {},
+                            "businessInterpretation": k.intelligence_decision.business_interpretation if k.intelligence_decision else "",
+                            "llmDecision": k.intelligence_decision.model_dump() if k.intelligence_decision else None,
+                            "validationStatus": k.validation_status,
+                        },
+                        "executionContract": build_widget_execution_contract(
+                            widget_id=k.kpi_id,
+                            widget_type="KPI",
+                            source_model=kw.source_model_id,
+                            measures=k.source_measures or [k.source_measure],
+                            dimensions=k.suitable_dimensions,
+                            aggregation=k.aggregation,
+                        ),
                         "sacCompatibility": {
                             "status": "native",
                             "sacWidgetId": "numeric_point",
@@ -618,21 +1204,30 @@ class MultiDashboardGenerator:
                 resolved_type, was_remapped, remap_reason = resolve_sac_chart_type(raw_type)
                 sac_def = SAC_VERIFIED_WIDGETS.get(resolved_type)
 
+                half_w = int((canvas_w - margin_x * 2 - chart_gap) / 2)
+                c_span = ch.get("col_span")
                 w_span = (
                     canvas_w - margin_x * 2
-                    if cw.size == "full"
-                    else (third_w * 2 + chart_gap if cw.size == "wide" else third_w)
+                    if cw.size == "full" or c_span == 12
+                    else (half_w if cw.size == "half" or c_span == 6 else (third_w * 2 + chart_gap if cw.size == "wide" else third_w))
                 )
                 if cur_x + w_span > canvas_w - margin_x + 4:
                     cur_x = margin_x
                     cur_y += row_max_h + chart_gap
 
-                bp_widgets.append({
+                meas_list = [m for m in [ch.get("measure"), ch.get("secondary_measure")] if m]
+                dims_list = ch.get("dimensions") or []
+                chart_title = ch.get("title") or "Chart"
+                legend_vis = ch.get("legend_visible", True)
+                legend_pos = ch.get("legend_position", "top")
+                primary_hex = ch.get("color") or "#1769C2"
+
+                chart_entry: Dict[str, Any] = {
                     "widgetId": cw.widget_id,
-                    "widgetName": ch.get("title", "Chart"),
+                    "widgetName": chart_title,
                     "widgetType": "Table" if resolved_type == "table" else "Chart",
                     "dashboardPage": dash.name,
-                    "displayTitle": ch.get("title", "Chart"),
+                    "displayTitle": chart_title,
                     "description": ch.get("business_purpose", ""),
                     "sourceModel": cw.source_model_id,
                     "position": {"x": cur_x, "y": cur_y, "width": w_span, "height": row_max_h, "zIndex": 2},
@@ -641,25 +1236,54 @@ class MultiDashboardGenerator:
                         "cdsTechnicalName": cw.source_model_id,
                         "primaryMeasure": ch.get("measure"),
                         "secondaryMeasure": ch.get("secondary_measure"),
-                        "selectedDimensions": ch.get("dimensions") or [],
+                        "selectedDimensions": dims_list,
                         "aggregationMethod": ch.get("aggregation", "SUM"),
                         "formula": None,
                     },
+                    "builderConfig": SACBlueprintGenerator.build_chart_builder_config(
+                        chart_type=resolved_type,
+                        measures=meas_list,
+                        dimensions=dims_list,
+                        aggregation=ch.get("aggregation", "SUM"),
+                        sorting=ch.get("sorting", "DESC"),
+                        legend_visible=legend_vis,
+                        legend_position=legend_pos,
+                    ),
+                    "styling": SACBlueprintGenerator.build_chart_styling_config(
+                        title=chart_title,
+                        subtitle=ch.get("subtitle", ""),
+                        width=w_span,
+                        height=row_max_h,
+                        measures=meas_list,
+                        dimensions=dims_list,
+                        primary_color=primary_hex,
+                        legend_visible=legend_vis,
+                        legend_position=legend_pos,
+                    ),
                     "chartConfig": {
                         "sacChartType": sac_def.sac_name if sac_def else resolved_type,
                         "sacWidgetId": resolved_type,
-                        "categoryAxis": (ch.get("dimensions") or [None])[0],
+                        "categoryAxis": (dims_list or [None])[0],
                         "valueAxis": ch.get("measure"),
-                        "series": [m for m in [ch.get("measure"), ch.get("secondary_measure")] if m],
-                        "measures": [m for m in [ch.get("measure"), ch.get("secondary_measure")] if m],
-                        "dimensions": ch.get("dimensions") or [],
-                        "legendVisible": ch.get("legend_visible", True),
-                        "legendPosition": ch.get("legend_position", "top"),
-                        "colors": ["#1769C2", "#8DBCE8", "#163A5F", "#45A1D9"],
-                        "chartTitle": ch.get("title"),
+                        "series": meas_list,
+                        "measures": meas_list,
+                        "dimensions": dims_list,
+                        "legendVisible": legend_vis,
+                        "legendPosition": legend_pos,
+                        "colors": [primary_hex, "#8DBCE8", "#163A5F", "#45A1D9"],
+                        "chartTitle": chart_title,
                         "chartSubtitle": cw.source_model_id,
                     },
                     "style": SACBlueprintGenerator._chart_style(),
+                    "executionContract": build_widget_execution_contract(
+                        widget_id=cw.widget_id,
+                        widget_type="Table" if resolved_type == "table" else "Chart",
+                        source_model=cw.source_model_id,
+                        measures=meas_list,
+                        dimensions=dims_list,
+                        aggregation=ch.get("aggregation", "SUM"),
+                        chart_type=resolved_type,
+                    ),
                     "sacCompatibility": {
                         "status": "limited" if was_remapped else "native",
                         "sacWidgetId": resolved_type,
@@ -668,35 +1292,98 @@ class MultiDashboardGenerator:
                         "limitations": [remap_reason] if was_remapped and remap_reason else [],
                         "manualSteps": [f"Add {sac_def.sac_name if sac_def else resolved_type} bound to {cw.source_model_id}."],
                     },
-                })
+                }
+                if resolved_type == "table":
+                    clean_meas = [m for m in meas_list if m not in dims_list]
+                    all_cols = dims_list + clean_meas
+                    chart_entry["tableConfig"] = {
+                        "dimensions": dims_list,
+                        "measures": clean_meas,
+                        "columnOrder": all_cols,
+                        "columnVisibility": {c: True for c in all_cols},
+                        "columnWidths": {c: 140 for c in all_cols},
+                        "drillDown": dims_list[1:],
+                        "sorting": {"field": ch.get("measure") or (dims_list[0] if dims_list else None), "direction": ch.get("sorting", "DESC")},
+                        "conditionalFormatting": {"enabled": True, "positiveColor": "#13865C", "negativeColor": "#D04452"},
+                        "numberFormat": ch.get("number_format", "compact_currency"),
+                        "totals": {"showTotalRow": True, "showSubtotals": False},
+                        "fontFamily": "Inter, IBM Plex Sans, sans-serif",
+                        "headerColor": "#102A43",
+                        "rowColor": "#20364D",
+                        "width": w_span,
+                        "height": row_max_h,
+                        "sacCompatibility": chart_entry["sacCompatibility"],
+                    }
+                bp_widgets.append(chart_entry)
                 cur_x += w_span + chart_gap
+
+            calc_measures_list = []
+            for sid in source_ids:
+                calc_measures_list.extend(cm.model_dump() for cm in derive_calculated_measures(models_by_id[sid]))
+
+            source_models_objs = [models_by_id[sid] for sid in source_ids]
+            data_model_registry = build_field_registry_from_models(source_models_objs).model_dump()
+            canvas_h = max(900, cur_y + row_max_h + 40)
+            layout_spec = LayoutSpec(
+                canvasWidth=canvas_w,
+                canvasHeight=canvas_h,
+                pageNavigation=[{"pageId": dash.dashboard_id, "title": dash.name}],
+            ).model_dump()
+            design_system = DesignSystemTheme().model_dump()
+            normalized_filters = normalize_global_filters(dash.accepted_filters, primary_model.model_id, models_by_id)
+            tri_widgets = [enrich_widget_tri_spec(w, idx) for idx, w in enumerate(bp_widgets)]
+            story_init = StoryInitializationSpec(
+                storyName=dash.name,
+                storyDescription=dash.description or f"User-composed SAC dashboard from {', '.join(source_ids)}.",
+                storyPageCreation=[dash.name],
+            )
+            model_sel = build_model_selection_spec(source_models_objs)
+            page_cfg = PageConfigurationSpec(canvasDimensions={"width": canvas_w, "height": canvas_h})
+            theme_cfg = ThemeConfigurationSpec()
+            input_controls = build_input_controls_spec(normalized_filters)
+            story_objects = build_story_objects_spec(dash.name, primary_model.display_name)
+            story_plan = build_story_construction_plan(story_init, model_sel, tri_widgets, input_controls, story_objects)
 
             blueprint = {
                 "blueprintVersion": SACBlueprintGenerator.BLUEPRINT_VERSION,
                 "sacRegistryVersion": SAC_REGISTRY_VERSION,
+                "storyInitialization": story_init.model_dump(),
+                "modelSelection": model_sel.model_dump(),
+                "pageConfiguration": page_cfg.model_dump(),
+                "themeConfiguration": theme_cfg.model_dump(),
+                "inputControls": input_controls,
+                "storyObjects": story_objects,
+                "capabilityRegistry": get_sac_property_capabilities(),
+                "storyConstructionPlan": story_plan.model_dump(),
                 "dashboard": {
                     "dashboardId": dash.dashboard_id,
                     "dashboardName": dash.name,
-                    "description": dash.description or f"User-composed SAC dashboard from {', '.join(source_ids)}.",
+                    "description": story_init.storyDescription,
                     "sourceCdsView": primary_model.display_name if len(source_ids) == 1 else f"Consolidated ({len(source_ids)} CDS Views)",
                     "sourceTechnicalName": ", ".join(source_ids),
                     "sourceModels": source_ids,
+                    "createdAt": datetime.now(timezone.utc).isoformat(),
                     "relationships": [
                         r.model_dump() for r in accepted_relationships
                         if r.source_model in source_ids and r.target_model in source_ids
                     ],
                     "canvasWidth": canvas_w,
-                    "canvasHeight": max(900, cur_y + row_max_h + 40),
+                    "canvasHeight": canvas_h,
                     "backgroundColor": "#F4F8FD",
                     "filterPanelBackgroundColor": "#EAF3FA",
                     "headerBackgroundColor": "#102A43",
                     "theme": "Royal Blue Enterprise (PowerPoint SAC Reference)",
                     "pageNavigation": [{"pageId": dash.dashboard_id, "title": dash.name}],
-                    "globalFilters": [],
-                    "widgetCount": len(bp_widgets),
+                    "globalFilters": dash.accepted_filters,
+                    "widgetCount": len(tri_widgets),
                     "blueprintVersion": SACBlueprintGenerator.BLUEPRINT_VERSION,
                 },
-                "widgets": bp_widgets,
+                "globalFiltersNormalized": normalized_filters,
+                "dataModel": data_model_registry,
+                "layout": layout_spec,
+                "designSystem": design_system,
+                "calculatedMeasures": calc_measures_list,
+                "widgets": tri_widgets,
                 "sacCompatibilitySummary": {
                     "nativeCount": sum(1 for w in bp_widgets if w["sacCompatibility"]["status"] == "native"),
                     "limitedCount": sum(1 for w in bp_widgets if w["sacCompatibility"]["status"] == "limited"),
@@ -705,15 +1392,21 @@ class MultiDashboardGenerator:
                     "importDisclaimer": "Internal SAC Builder Blueprint JSON representing this dashboard's exact configured widgets.",
                 },
             }
+            val_res = validate_sac_blueprint(blueprint, models_by_id)
+            q_score = score_blueprint_quality(blueprint, val_res)
+            blueprint["validationResult"] = val_res.model_dump()
+            blueprint["qualityScore"] = q_score.model_dump()
 
             results.append({
                 "dashboard_id": dash.dashboard_id,
                 "name": dash.name,
                 "layout_mode": dash.layout_mode,
                 "source_models": source_ids,
+                "accepted_filters": dash.accepted_filters,
                 "kpi_widgets": [w.model_dump() for w in kpi_widgets],
                 "chart_widgets": [w.model_dump() for w in chart_widgets],
                 "blueprint": blueprint,
+                "sac_blueprint": blueprint,
             })
 
         return results

@@ -109,8 +109,8 @@ export function getKPIStatus(kpiDefinition, currentValue, comparisonValue, { fla
     varianceValue = ((curr - comp) / Math.abs(comp)) * 100;
   }
 
-  // Round check for flat / insignificant movement
-  if (Math.abs(varianceValue) <= flatThreshold) {
+  // Universal purely numerical comparison rule
+  if (curr === comp) {
     return {
       trendDirection: 'flat',
       performanceStatus: 'neutral',
@@ -121,19 +121,13 @@ export function getKPIStatus(kpiDefinition, currentValue, comparisonValue, { fla
     };
   }
 
-  const trendDirection = varianceValue > 0 ? 'increasing' : 'decreasing';
-
-  let performanceStatus = 'neutral';
-  if (def.direction === 'higher_is_better') {
-    performanceStatus = trendDirection === 'increasing' ? 'favourable' : 'unfavourable';
-  } else if (def.direction === 'lower_is_better') {
-    performanceStatus = trendDirection === 'decreasing' ? 'favourable' : 'unfavourable';
-  }
+  const trendDirection = curr > comp ? 'increasing' : 'decreasing';
+  const performanceStatus = curr > comp ? 'favourable' : 'unfavourable';
 
   return {
     trendDirection,
     performanceStatus,
-    color: KPI_COLORS[performanceStatus] || KPI_COLORS.neutral,
+    color: KPI_COLORS[performanceStatus],
     varianceValue,
     varianceUnit,
     formattedVariance: formatVariance(varianceValue, varianceUnit, decimals),

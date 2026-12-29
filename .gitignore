@@ -1,30 +1,33 @@
+# Environment files and secrets
+.env
+.env.*
+!.env.example
+!.env.template
+
 # Python
 __pycache__/
 *.py[cod]
-*$py.class
-
-# Environments
-.env
-.venv
-env/
+.pytest_cache/
+.mypy_cache/
+.venv/
 venv/
-ENV/
-env.bak/
-venv.bak/
 
-# Distribution / packaging
+# Generated caches
+.plan_cache/
+.gemini_models_cache.json
+
+# Node
+node_modules/
 dist/
-build/
-*.egg-info/
-.eggs/
+.next/
 
-# IDEs
+# IDE
 .vscode/
 .idea/
-*.swp
-*.swo
 
-# Project specific
-Output.txt
-.gemini/
-.gemini_models_cache.json
+# Logs
+*.log
+
+# OS
+.DS_Store
+Thumbs.db

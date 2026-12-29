@@ -13,18 +13,22 @@ from rich.console import Console
 console = Console()
 
 PREFERRED_MODELS_PRIORITY = [
-    "gemini-2.5-flash",
+    "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
+    "gemini-3-flash-preview",
+    "gemini-3.1-pro-preview",
+    "gemini-2.5-flash-lite",
     "gemini-2.0-flash",
     "gemini-2.0-flash-001",
+    "gemini-2.0-flash-lite",
+    "gemini-2.0-flash-lite-preview-02-05",
     "gemini-1.5-flash",
     "gemini-1.5-flash-001",
     "gemini-1.5-flash-002",
     "gemini-flash-latest",
-    "gemini-2.5-flash-lite",
-    "gemini-2.0-flash-lite",
-    "gemini-2.0-flash-lite-preview-02-05",
     "gemini-flash-lite-latest",
     "gemini-1.5-flash-8b",
+    "gemini-2.5-flash",
     "gemini-2.5-pro",
     "gemini-2.0-flash-thinking-exp",
     "gemini-2.0-flash-thinking-exp-1219",
@@ -32,13 +36,11 @@ PREFERRED_MODELS_PRIORITY = [
     "gemini-1.5-pro",
     "gemini-1.5-pro-001",
     "gemini-1.5-pro-002",
-    "gemini-3-flash-preview",
-    "gemini-3.1-flash-lite",
-    "gemini-3.1-pro-preview",
 ]
 
 EXCLUDED_KEYWORDS = [
     "tts",
+    "-tts",
     "image",
     "vision",
     "embedding",
@@ -48,10 +50,7 @@ EXCLUDED_KEYWORDS = [
 ]
 
 DEFAULT_FALLBACK_MODELS = [
-    "gemini-2.5-flash",
-    "gemini-2.0-flash",
-    "gemini-1.5-flash",
-    "gemini-2.5-flash-lite",
+    "gemini-3.5-flash-lite",
 ]
 
 _MODEL_CACHE: Dict[str, Dict[str, Any]] = {}
@@ -105,13 +104,24 @@ def discover_available_gemini_models(api_key: str, timeout: int = 10) -> List[Di
         return []
 
 
-def get_top_gemini_models(api_key: str, limit: int = 4, force_refresh: bool = False) -> List[str]:
+def get_top_gemini_models(
+    api_key: str,
+    limit: int = 4,
+    force_refresh: bool = False,
+    primary_model: str = "gemini-3.5-flash-lite",
+) -> List[str]:
     """
     Returns the top N verified working Gemini models for the given API key.
-    Checks RAM cache, then disk cache, then live API discovery.
+    Always pins `primary_model` first so discovery can never silently override it
+    with an older model such as gemini-2.5-flash.
     """
     if not api_key:
         return []
+
+    pinned = (primary_model or "").strip()
+    if pinned:
+        # Honor the explicitly configured primary model first without letting discovery override it.
+        return [pinned]
 
     key_hash = _get_key_hash(api_key)
     now = time.time()

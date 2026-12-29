@@ -250,6 +250,12 @@ class CDSConsumptionViewAdapter(MetadataAdapter):
                 ann["AnalyticsDetails.query.axis"] = d["axis"]
             if d.get("display"):
                 ann["AnalyticsDetails.query.display"] = d["display"]
+            if d.get("isCurrencyCode"):
+                ann["Semantics.currencyCode"] = True
+                ann["Common.IsCurrency"] = True
+            if d.get("isUnitOfMeasure"):
+                ann["Semantics.unitOfMeasure"] = True
+                ann["Common.IsUnit"] = True
             low_name = d["name"].lower()
             if "date" in low_name or "year" in low_name or "month" in low_name:
                 ann["Common.IsCalendarDate"] = True
@@ -269,13 +275,24 @@ class CDSConsumptionViewAdapter(MetadataAdapter):
             pos += 1
 
         for m in [*parsed.get("measures", []), *parsed.get("calculatedKpis", [])]:
+            raw_agg = m.get("aggregation")
+            clean_agg = str(raw_agg).strip().lstrip("#").upper() if raw_agg else None
+            clean_currency_code = str(m["currencyCode"]).strip().strip("'") if m.get("currencyCode") else None
+            clean_uom = str(m["unitOfMeasure"]).strip().strip("'") if m.get("unitOfMeasure") else None
             ann = {
                 "Analytics.Measure": True,
                 "sap:aggregation-role": "measure",
                 "Common.Label": m.get("label") or m["name"],
             }
-            if m.get("aggregation"):
-                ann["Aggregation.default"] = m["aggregation"]
+            if clean_agg:
+                ann["Aggregation.default"] = clean_agg
+            if clean_currency_code:
+                ann["Semantics.amount.currencyCode"] = clean_currency_code
+                ann["sap:semantics"] = "amount"
+            if clean_uom:
+                ann["Semantics.quantity.unitOfMeasure"] = clean_uom
+                if not clean_currency_code:
+                    ann["sap:semantics"] = "quantity"
             if m.get("formula"):
                 ann["AnalyticsDetails.query.formula"] = m["formula"]
 
@@ -286,9 +303,10 @@ class CDSConsumptionViewAdapter(MetadataAdapter):
                 edm_type="Edm.Decimal",
                 nullable=True,
                 is_key=bool(m.get("key", False)),
+                aggregation=clean_agg,
                 aggregatable=True,
-                currency_field=m.get("currencyCode"),
-                unit_field=m.get("unitOfMeasure"),
+                currency_field=clean_currency_code,
+                unit_field=clean_uom,
                 annotations=ann,
                 position=pos,
                 entity_set=view_name,
@@ -370,125 +388,17 @@ class CDSConsumptionViewAdapter(MetadataAdapter):
         search: Optional[str] = None,
         business_area: Optional[str] = None,
     ) -> List[CDSViewSummary]:
-        views: List[CDSViewSummary] = []
-
-        if self.is_live_configured():
-            try:
-                base = config.S4HANA_BASE_URL.rstrip("/")
-                cat = config.S4HANA_CATALOG_SERVICE.strip("/")
-                url = f"{base}/{cat}/ServiceCollection?$format=json&sap-client={config.S4HANA_CLIENT}"
-                resp = requests.get(
-                    url,
-                    headers=self._get_live_auth_headers(),
-                    auth=self._live_basic_auth(),
-                    timeout=20,
-                )
-                resp.raise_for_status()
-                results = resp.json().get("d", {}).get("results", [])
-                for svc in results[:50]:
-                    tech = svc.get("TechnicalServiceName") or svc.get("ID") or ""
-                    if not tech:
-                        continue
-                    views.append(CDSViewSummary(
-                        model_id=tech,
-                        cds_technical_name=tech,
-                        space_id=f"S4HANA_{config.S4HANA_CLIENT}",
-                        display_name=svc.get("Title") or tech,
-                        description=svc.get("Description") or "SAP S/4HANA OData CDS Service",
-                        source_type=self.source_type,
-                        is_sample=False,
-                        business_area="SAP S/4HANA Live",
-                        connection_mode="live_s4hana_odata",
-                        analytical_capabilities=["OData V2/V4 Service"],
-                    ))
-            except Exception as exc:
-                # Fallback gracefully if live catalog lookup fails, keeping error visibility
-                raise RuntimeError(f"SAP S/4HANA Catalog discovery failed: {exc}") from exc
-        else:
-            for stem, xml_path in self._discover_local_files().items():
-                extracted = self._edmx_parser._parse_edmx(xml_path, stem, "S4HANA_LOCAL_REF")
-                extracted.source_type = self.source_type
-                extracted.is_sample = True
-                meas_cnt = sum(1 for f in extracted.fields if (f.annotations or {}).get("Analytics.Measure") or (f.annotations or {}).get("sap:aggregation-role") == "measure")
-                dim_cnt = sum(1 for f in extracted.fields if f not in [] and not ((f.annotations or {}).get("Analytics.Measure") or (f.annotations or {}).get("sap:aggregation-role") == "measure"))
-                time_cnt = sum(1 for f in extracted.fields if (f.annotations or {}).get("Common.IsCalendarDate") or (f.annotations or {}).get("Common.IsCalendarYearMonth") or (f.annotations or {}).get("Common.IsFiscalQuarter"))
-                area = self._infer_business_area(extracted)
-                caps = self._build_capabilities(extracted)
-                views.append(CDSViewSummary(
-                    model_id=extracted.model_id,
-                    cds_technical_name=extracted.model_id,
-                    space_id=f"S4HANA_LOCAL_REF",
-                    display_name=extracted.display_name,
-                    description=extracted.description,
-                    source_type=self.source_type,
-                    is_sample=True,
-                    field_count=len(extracted.fields),
-                    relationship_count=len(extracted.relationships),
-                    business_area=area,
-                    view_type=str(extracted.model_annotations.get("VDM.viewType") or "CONSUMPTION"),
-                    analytical_query=bool(extracted.model_annotations.get("Analytics.query", True)),
-                    connection_mode="local_cds_reference",
-                    analytical_capabilities=caps,
-                    measures_count=meas_cnt,
-                    dimensions_count=dim_cnt,
-                    time_dimensions_count=time_cnt,
-                    associations_count=len(extracted.relationships),
-                ))
-
-        if business_area and business_area.lower() != "all":
-            views = [v for v in views if v.business_area.lower() == business_area.lower()]
-
-        if search and search.strip():
-            q = search.strip().lower()
-            views = [
-                v for v in views
-                if q in v.cds_technical_name.lower()
-                or q in (v.display_name or "").lower()
-                or q in (v.description or "").lower()
-                or q in v.business_area.lower()
-            ]
-
-        return views
+        raise NotImplementedError(
+            "Legacy OData/local XML view discovery has been removed. Use async list_views_live() via SAP ADT."
+        )
 
     def list_models(self) -> List[ModelSummary]:
         return list(self.list_views())
 
     def extract_metadata(self, model_id: str, space_id: Optional[str] = None) -> ExtractedModelMetadata:
-        if self.is_live_configured():
-            base = config.S4HANA_BASE_URL.rstrip("/")
-            url = f"{base}/sap/opu/odata/sap/{model_id}/$metadata?sap-client={config.S4HANA_CLIENT}"
-            resp = requests.get(
-                url,
-                headers={"Accept": "application/xml"},
-                auth=self._live_basic_auth(),
-                timeout=20,
-            )
-            resp.raise_for_status()
-            tmp_root = ET.fromstring(resp.text)
-            # Write parsed metadata via temporary in-memory path or parse directly
-            tmp_path = self.cds_dir / f"__live_{model_id}.xml"
-            tmp_path.write_text(resp.text, encoding="utf-8")
-            try:
-                extracted = self._edmx_parser._parse_edmx(tmp_path, model_id, space_id or f"S4HANA_{config.S4HANA_CLIENT}")
-            finally:
-                if tmp_path.exists():
-                    tmp_path.unlink()
-            extracted.source_type = self.source_type
-            extracted.is_sample = False
-            extracted.space_id = space_id or f"S4HANA_{config.S4HANA_CLIENT}"
-            return extracted
-
-        files = self._discover_local_files()
-        target = files.get(model_id.upper())
-        if not target:
-            raise FileNotFoundError(
-                f"CDS Consumption View '{model_id}' not found. Available views: {sorted(files.keys())}"
-            )
-        extracted = self._edmx_parser._parse_edmx(target, model_id.upper(), space_id or "S4HANA_LOCAL_REF")
-        extracted.source_type = self.source_type
-        extracted.is_sample = True
-        extracted.space_id = space_id or "S4HANA_LOCAL_REF"
-        return extracted
+        raise NotImplementedError(
+            "Legacy OData/local XML metadata extraction has been removed. Use async extract_metadata_live() via SAP ADT."
+        )
 
     def try_fetch_ddl_source(self, model_id: str) -> tuple[bool, Optional[str], str]:
         """

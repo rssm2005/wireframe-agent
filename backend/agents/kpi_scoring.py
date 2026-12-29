@@ -17,8 +17,16 @@ from typing import Any, Dict, List, Optional, Set
 import uuid
 from pydantic import BaseModel, Field
 
+from agents.calculated_measures import (
+    CalculatedMeasureDefinition,
+    DivisionByZeroError,
+    FormulaEngine,
+    FormulaExecutionResult,
+    safe_eval_ast,
+)
 from agents.cds_understanding import DataUnderstandingReport
 from agents.classifier import Additivity, ClassifiedModel
+from agents.kpi_comparison_engine import KPIComparisonContract, evaluate_kpi_comparison
 from agents.kpi_recommender import KpiRecommendation
 
 
@@ -54,6 +62,7 @@ class ScoredKpiRecommendation(BaseModel):
     is_custom: bool = False
     is_edited: bool = False
     supporting_text: str = ""
+    comparison_contract: Optional[KPIComparisonContract] = None
 
 
 class KpiValidationResult(BaseModel):
@@ -63,6 +72,8 @@ class KpiValidationResult(BaseModel):
     referenced_measures: List[str] = Field(default_factory=list)
     compatible_units: bool = True
     calculated_actual_value: Optional[float] = None
+    calculation_status: str = "ok"
+    calculated_measure: Optional[CalculatedMeasureDefinition] = None
 
 
 class CustomKpiInput(BaseModel):
@@ -87,41 +98,10 @@ class CustomKpiInput(BaseModel):
 
 def _safe_eval_arithmetic(expr: str, env: Dict[str, float]) -> float:
     """Safely evaluate arithmetic expression over aggregated measure variables."""
-    tree = ast.parse(expr, mode="eval")
-
-    def _eval(node: ast.AST) -> float:
-        if isinstance(node, ast.Expression):
-            return _eval(node.body)
-        if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)):
-            return float(node.value)
-        if isinstance(node, ast.Name):
-            if node.id not in env:
-                raise ValueError(f"Unknown measure identifier '{node.id}' in formula.")
-            return float(env[node.id])
-        if isinstance(node, ast.UnaryOp):
-            val = _eval(node.operand)
-            if isinstance(node.op, ast.USub):
-                return -val
-            if isinstance(node.op, ast.UAdd):
-                return val
-            raise ValueError("Unsupported unary operator.")
-        if isinstance(node, ast.BinOp):
-            left = _eval(node.left)
-            right = _eval(node.right)
-            if isinstance(node.op, ast.Add):
-                return left + right
-            if isinstance(node.op, ast.Sub):
-                return left - right
-            if isinstance(node.op, ast.Mult):
-                return left * right
-            if isinstance(node.op, ast.Div):
-                if right == 0:
-                    return 0.0
-                return left / right
-            raise ValueError("Unsupported binary operator.")
-        raise ValueError(f"Unsupported syntax in formula: {type(node).__name__}")
-
-    return _eval(tree)
+    try:
+        return safe_eval_ast(expr, env)
+    except DivisionByZeroError:
+        return 0.0
 
 
 class KPIDefinitionValidator:
@@ -159,6 +139,25 @@ class KPIDefinitionValidator:
             return max(vals)
         return sum(vals)
 
+    def calculate_with_status(
+        self,
+        records: List[Dict[str, Any]],
+        primary_measure: str,
+        aggregation: str = "SUM",
+        formula: Optional[str] = None,
+        secondary_measure: Optional[str] = None,
+        additional_measures: Optional[List[str]] = None,
+    ) -> FormulaExecutionResult:
+        """Evaluate KPI formula via FormulaEngine, preserving division-by-zero and missing-data status."""
+        return FormulaEngine.evaluate_formula(
+            records=records,
+            primary_measure=primary_measure,
+            aggregation=aggregation,
+            formula=formula,
+            secondary_measure=secondary_measure,
+            additional_measures=additional_measures,
+        )
+
     def calculate_on_records(
         self,
         records: List[Dict[str, Any]],
@@ -168,39 +167,15 @@ class KPIDefinitionValidator:
         secondary_measure: Optional[str] = None,
         additional_measures: Optional[List[str]] = None,
     ) -> Optional[float]:
-        if not records:
-            return None
-        if not formula or not formula.strip():
-            return round(self._aggregate_measure(records, primary_measure, aggregation), 4)
-
-        expr = formula.strip()
-        # Support AGG(Field) calls inside formula by pre-evaluating them into env variables
-        agg_pattern = re.compile(r"\b(SUM|AVG|MIN|MAX|COUNT|COUNT_DISTINCT)\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)", re.IGNORECASE)
-        env: Dict[str, float] = {}
-
-        def _replace_agg(match: re.Match) -> str:
-            fn = match.group(1).upper()
-            fld = match.group(2)
-            var_name = f"__agg_{fn}_{fld}"
-            env[var_name] = self._aggregate_measure(records, fld, fn)
-            return var_name
-
-        normalized_expr = agg_pattern.sub(_replace_agg, expr)
-        # Any bare measure identifier uses the KPI's default aggregation
-        for ident in self._extract_identifiers(normalized_expr):
-            if ident not in env:
-                env[ident] = self._aggregate_measure(records, ident, aggregation)
-
-        if primary_measure and primary_measure not in env:
-            env[primary_measure] = self._aggregate_measure(records, primary_measure, aggregation)
-        if secondary_measure and secondary_measure not in env:
-            env[secondary_measure] = self._aggregate_measure(records, secondary_measure, aggregation)
-        for m in (additional_measures or []):
-            if m and m not in env:
-                env[m] = self._aggregate_measure(records, m, aggregation)
-
-        val = _safe_eval_arithmetic(normalized_expr, env)
-        return round(val, 4)
+        res = self.calculate_with_status(
+            records=records,
+            primary_measure=primary_measure,
+            aggregation=aggregation,
+            formula=formula,
+            secondary_measure=secondary_measure,
+            additional_measures=additional_measures,
+        )
+        return res.value
 
     def validate(
         self,
@@ -268,9 +243,10 @@ class KPIDefinitionValidator:
                 )
 
         calc_val = None
+        calc_status = "ok"
         if not errors and actual_records:
             try:
-                calc_val = self.calculate_on_records(
+                exec_res = self.calculate_with_status(
                     actual_records,
                     primary_measure=kpi_input.primary_measure,
                     aggregation=agg,
@@ -278,8 +254,35 @@ class KPIDefinitionValidator:
                     secondary_measure=kpi_input.secondary_measure,
                     additional_measures=kpi_input.additional_measures,
                 )
+                calc_val = exec_res.value
+                calc_status = exec_res.status
+                if exec_res.warning and exec_res.status in ("division_by_zero", "missing_data"):
+                    warnings.append(exec_res.warning)
+                if exec_res.status == "invalid_formula":
+                    errors.append(f"Formula evaluation failed on actual records: {exec_res.warning}")
             except Exception as exc:
                 errors.append(f"Formula evaluation failed on actual records: {exc}")
+
+        calc_measure = None
+        if kpi_input.formula and kpi_input.formula.strip():
+            is_pct = "*100" in kpi_input.formula.replace(" ", "") or kpi_input.format_hint == "percent" or (kpi_input.unit or "").strip() == "%"
+            is_curr = (not is_pct) and bool(kpi_input.currency_field or kpi_input.format_hint == "currency")
+            calc_measure = CalculatedMeasureDefinition(
+                name=kpi_input.kpi_name,
+                business_description=kpi_input.description or f"Calculated measure {kpi_input.kpi_name}",
+                formula=kpi_input.formula.strip(),
+                required_source_fields=referenced or [kpi_input.primary_measure],
+                output_data_type="percentage" if is_pct else ("currency" if is_curr else "number"),
+                output_unit_or_currency="%" if is_pct else (kpi_input.unit or kpi_input.currency_field),
+                aggregation_behavior="FORMULA",
+                calculation_level="post_aggregation",
+                validation_status="invalid" if errors else ("warning" if warnings else "valid"),
+                validation_notes=warnings or errors,
+                is_percentage=is_pct,
+                is_currency=is_curr,
+                primary_measure=kpi_input.primary_measure,
+                secondary_measure=kpi_input.secondary_measure,
+            )
 
         return KpiValidationResult(
             is_valid=len(errors) == 0,
@@ -288,6 +291,8 @@ class KPIDefinitionValidator:
             referenced_measures=referenced,
             compatible_units=compatible_units,
             calculated_actual_value=calc_val,
+            calculation_status=calc_status,
+            calculated_measure=calc_measure,
         )
 
 
@@ -389,37 +394,143 @@ class KPIRecommendationScorer:
             priority = "High" if total >= 85 else ("Medium" if total >= 70 else "Low")
             confidence = round(min(0.99, total / 100.0), 2)
 
-            actual_val = self.validator.calculate_on_records(
-                actual_records,
-                primary_measure=kpi.source_measure,
-                aggregation=kpi.aggregation,
-                formula=kpi.formula,
-                secondary_measure=kpi.source_measures[1] if len(kpi.source_measures) > 1 else None,
-            )
+            fr = getattr(kpi, "formula_resolution", None)
+            if fr is not None and fr.verification_status in ("unverified", "invalid"):
+                actual_val = None
+                missing_deps.append(fr.rejection_reason or f"Formula {fr.verification_status}")
+            else:
+                eff_formula = (fr.formula if (fr is not None and fr.formula) else kpi.formula)
+                eff_secondary = (
+                    fr.denominator_field
+                    if (fr is not None and fr.denominator_field)
+                    else (kpi.source_measures[1] if len(kpi.source_measures) > 1 else None)
+                )
+                eff_primary = (
+                    fr.numerator_field
+                    if (fr is not None and fr.numerator_field and not eff_formula)
+                    else kpi.source_measure
+                )
+                actual_val = self.validator.calculate_on_records(
+                    actual_records,
+                    primary_measure=eff_primary,
+                    aggregation=kpi.aggregation,
+                    formula=eff_formula,
+                    secondary_measure=eff_secondary,
+                )
 
-            # Period-over-period comparison on actual records if time dimension exists
+            # Authoritative CY vs PY comparison on actual records
             actual_comp = None
             actual_var_pct = None
-            time_field = understanding.time_coverage.get("primary_time_field")
-            periods = understanding.time_coverage.get("periods") or []
-            if time_field and len(periods) >= 2 and actual_val is not None:
-                latest_p = periods[-1]
-                latest_rows = [r for r in actual_records if str(r.get(time_field)) == latest_p]
-                if latest_rows:
-                    latest_v = self.validator.calculate_on_records(
-                        latest_rows,
+            cy_year: Optional[str] = None
+            py_year: Optional[str] = None
+            cy_val: Optional[float] = None
+            py_val: Optional[float] = None
+
+            time_dims = [d for d in (model.time_dimensions or []) if not d.is_hidden]
+            yr_dim_names = [
+                d.technical_name for d in time_dims
+                if getattr(d, "time_granularity", None) == "year" or "year" in d.technical_name.lower()
+            ]
+            other_time_names = [d.technical_name for d in time_dims if d.technical_name not in yr_dim_names]
+            ordered_year_fields = yr_dim_names + other_time_names
+            if not ordered_year_fields and actual_records and "CalendarYear" in actual_records[0]:
+                ordered_year_fields = ["CalendarYear"]
+
+            yr_buckets: Dict[str, List[Dict[str, Any]]] = {}
+            for r in actual_records:
+                y_found: Optional[str] = None
+                for tf in ordered_year_fields:
+                    raw_tv = r.get(tf)
+                    if raw_tv is not None:
+                        m_yr = re.search(r"\d{4}", str(raw_tv))
+                        if m_yr:
+                            y_found = m_yr.group(0)
+                            break
+                if y_found:
+                    yr_buckets.setdefault(y_found, []).append(r)
+
+            yr_keys = sorted(yr_buckets.keys(), key=lambda y: int(y))
+            if len(yr_keys) >= 2:
+                cy_year = yr_keys[-1]
+                py_year = yr_keys[-2]
+                cy_val = self.validator.calculate_on_records(
+                    yr_buckets[cy_year],
+                    primary_measure=kpi.source_measure,
+                    aggregation=kpi.aggregation,
+                    formula=kpi.formula,
+                    secondary_measure=kpi.source_measures[1] if len(kpi.source_measures) > 1 else None,
+                )
+                py_val = self.validator.calculate_on_records(
+                    yr_buckets[py_year],
+                    primary_measure=kpi.source_measure,
+                    aggregation=kpi.aggregation,
+                    formula=kpi.formula,
+                    secondary_measure=kpi.source_measures[1] if len(kpi.source_measures) > 1 else None,
+                )
+                if cy_val is not None:
+                    actual_val = cy_val
+                actual_comp = py_val
+                if cy_val is not None and py_val is not None and py_val != 0:
+                    actual_var_pct = round(((cy_val - py_val) / abs(py_val)) * 100.0, 2)
+            elif len(yr_keys) == 1:
+                cy_year = yr_keys[0]
+
+            # Universal time-dimension resolution for historical sparkline:
+            # 1. Year-Month -> 2. Date -> 3. Year -> 4. Other chronological time dimension
+            ym_candidates = [d.technical_name for d in time_dims if getattr(d, "time_granularity", None) == "year_month" or "month" in d.technical_name.lower()]
+            date_candidates = [d.technical_name for d in time_dims if getattr(d, "time_granularity", None) == "date" or "date" in d.technical_name.lower()]
+            yr_only_candidates = [d.technical_name for d in time_dims if getattr(d, "time_granularity", None) == "year" or "year" in d.technical_name.lower()]
+            fallback_time = [d.technical_name for d in time_dims]
+            hist_field = next(
+                (f for f in (ym_candidates + date_candidates + yr_only_candidates + fallback_time) if actual_records and any(r.get(f) is not None for r in actual_records)),
+                None,
+            )
+            hist_series: List[float] = []
+            if hist_field and actual_records:
+                h_buckets: Dict[str, List[Dict[str, Any]]] = {}
+                for r in actual_records:
+                    hv = r.get(hist_field)
+                    if hv is not None and str(hv).strip():
+                        h_buckets.setdefault(str(hv).strip(), []).append(r)
+                for hk in sorted(h_buckets.keys()):
+                    val = self.validator.calculate_on_records(
+                        h_buckets[hk],
                         primary_measure=kpi.source_measure,
                         aggregation=kpi.aggregation,
                         formula=kpi.formula,
                         secondary_measure=kpi.source_measures[1] if len(kpi.source_measures) > 1 else None,
                     )
-                    # Compare latest period against per-period average across actual records
-                    if kpi.aggregation in ("AVG", "FORMULA", "RATIO") or kpi.format_hint == "percent":
-                        actual_comp = actual_val
-                    else:
-                        actual_comp = round(actual_val / len(periods), 4)
-                    if latest_v is not None and actual_comp and actual_comp != 0:
-                        actual_var_pct = round(((latest_v - actual_comp) / abs(actual_comp)) * 100.0, 2)
+                    if val is not None:
+                        hist_series.append(val)
+
+            llm_dir = (
+                kpi.intelligence_decision.business_direction
+                if getattr(kpi, "intelligence_decision", None) is not None
+                else "unclassified"
+            )
+            resolved_dir = (
+                llm_dir
+                if llm_dir in ("higher_is_better", "lower_is_better", "neutral")
+                else self._infer_trend_direction(kpi)
+            )
+            comp_logic = (
+                "Current Year vs Previous Year (CY vs PY)"
+                if len(yr_keys) >= 2
+                else "Previous Year N/A"
+            )
+
+            comp_contract = evaluate_kpi_comparison(
+                current_value=cy_val if len(yr_keys) >= 2 else actual_val,
+                previous_value=py_val,
+                business_direction=resolved_dir,
+                comparison_meaningful=True,
+                current_period=cy_year,
+                previous_period=py_year,
+                is_percentage=(kpi.format_hint == "percent"),
+                trend_series=hist_series,
+                unit=kpi.unit,
+                currency=kpi.currency_field,
+            )
 
             scored.append(ScoredKpiRecommendation(
                 kpi=kpi,
@@ -437,13 +548,14 @@ class KPIRecommendationScorer:
                 explanation=f"Deterministic score {total}/100 ({priority} priority): {kpi.reason_for_selection}",
                 missing_dependencies=missing_deps,
                 calculation_feasibility="feasible" if not missing_deps else "partial",
-                trend_direction=self._infer_trend_direction(kpi),
-                comparison_logic="Latest Period vs Period Avg (Actuals)" if understanding.comparison_feasibility.get("period_over_period") else "Baseline N/A",
+                trend_direction=resolved_dir,
+                comparison_logic=comp_logic,
                 decimal_precision=1 if kpi.format_hint == "percent" else 2,
                 actual_value=actual_val,
                 actual_comparison_value=actual_comp,
                 actual_variance_pct=actual_var_pct,
                 lineage_basis="actual_only",
+                comparison_contract=comp_contract,
             ))
 
         scored.sort(key=lambda s: s.score, reverse=True)

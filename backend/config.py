@@ -2,38 +2,18 @@ import os
 from pathlib import Path
 from dotenv import load_dotenv
 
-# Load .env from backend/ or project root; if absent, load non-placeholder LLM keys from .env.example
+# Load .env from backend/ or project root ONLY (never load credentials from .env.example)
 _project_root = Path(__file__).resolve().parent
 _env_path = _project_root / ".env"
 if not _env_path.exists():
     _env_path = _project_root.parent / ".env"
-_env_example_path = _project_root / ".env.example"
-if not _env_example_path.exists():
-    _env_example_path = _project_root.parent / ".env.example"
 LOADED_ENV_PATH = None
 
 if _env_path.exists():
     load_dotenv(_env_path, override=False)
     LOADED_ENV_PATH = str(_env_path)
-elif _env_example_path.exists():
-    from dotenv import dotenv_values
-    _example_vals = dotenv_values(_env_example_path)
-    _llm_keys = (
-        "GEMINI_API_KEY", "GEMINI_API_KEY_2", "GEMINI_API_KEY_SECONDARY",
-        "GROQ_API_KEY", "GROQ_MODEL",
-        "OPENROUTER_API_KEY", "OPENROUTER_MODEL",
-        "PRIMARY_PROVIDER", "PRIMARY_MODEL",
-        "SECONDARY_PROVIDER", "SECONDARY_MODEL",
-        "THIRD_PROVIDER", "THIRD_MODEL",
-        "FOURTH_PROVIDER", "FOURTH_MODEL",
-    )
-    for _k in _llm_keys:
-        _v = (_example_vals.get(_k) or "").strip()
-        if _v and not _v.lower().startswith("your_") and not _v.lower().startswith("optional_"):
-            os.environ.setdefault(_k, _v)
-    LOADED_ENV_PATH = str(_env_example_path)
 else:
-    print(f"⚠️  No .env file found at {_env_path}.")
+    print(f"⚠️  No .env file found at {_env_path}. Using process environment variables only.")
 
 # SAP S/4HANA ADT Configuration
 SAP_HOST = os.getenv("SAP_HOST", "").strip()
@@ -74,6 +54,12 @@ SAC_TEMPLATE_STORY_ID = os.getenv("SAC_TEMPLATE_STORY_ID")
 # LLM Configuration
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 GEMINI_API_KEY_2 = os.getenv("GEMINI_API_KEY_2") or os.getenv("GEMINI_API_KEY_SECONDARY")
+GEMINI_PRIMARY_MODEL = (os.getenv("GEMINI_PRIMARY_MODEL", "gemini-3.5-flash-lite") or "gemini-3.5-flash-lite").strip()
+GEMINI_SECONDARY_MODEL = (os.getenv("GEMINI_SECONDARY_MODEL", "gemini-3.1-flash-lite") or "gemini-3.1-flash-lite").strip()
+KPI_LLM_DEADLINE_SECONDS = float(os.getenv("KPI_LLM_DEADLINE_SECONDS", "30"))
+CHART_LLM_DEADLINE_SECONDS = float(os.getenv("CHART_LLM_DEADLINE_SECONDS", "45"))
+FILTER_LLM_DEADLINE_SECONDS = float(os.getenv("FILTER_LLM_DEADLINE_SECONDS", "20"))
+MIN_LLM_REQUEST_TIMEOUT_SECONDS = float(os.getenv("MIN_LLM_REQUEST_TIMEOUT_SECONDS", "5.0"))
 GROQ_API_KEY = os.getenv("GROQ_API_KEY")
 OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY")
 GROQ_MODEL = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile")
@@ -88,3 +74,15 @@ THIRD_PROVIDER = os.getenv("THIRD_PROVIDER")
 THIRD_MODEL = os.getenv("THIRD_MODEL")
 FOURTH_PROVIDER = os.getenv("FOURTH_PROVIDER")
 FOURTH_MODEL = os.getenv("FOURTH_MODEL")
+
+# API Security Configuration (CORS allowlist & optional Bearer/X-API-Key authentication)
+ALLOWED_ORIGINS = [
+    origin.strip()
+    for origin in os.getenv(
+        "ALLOWED_ORIGINS",
+        "http://localhost:5173,http://127.0.0.1:5173",
+    ).split(",")
+    if origin.strip()
+]
+API_AUTH_TOKEN = os.getenv("API_AUTH_TOKEN", "").strip()
+LLM_SEND_SAMPLE_ROWS = False  # Hard-disabled: actual SAP rows are never sent to external LLMs.

@@ -395,3 +395,79 @@ export function semanticTone(deltaVal, favorableWhen = 'higher', threshold = 0.0
   return resolveKpiPerformanceStatus(deltaVal, favorableWhen, threshold).tone;
 }
 
+const TECHNICAL_CDS_RE = /^[ZIC]_[A-Z0-9_]+$/i;
+const GENERIC_CDS_WRAPPER_RE = /^SAP S\/4HANA CDS View\s*\([^)]+\)$/i;
+
+/**
+ * Resolve a business-friendly model display name from CDS analysis/metadata,
+ * never exposing technical CDS view identifiers like ZI_SPZ_SALESANALYSISFLAT.
+ */
+export function resolveModelDisplayName(analysisOrModel, fallbackLabel = 'CDS Model') {
+  if (!analysisOrModel) return fallbackLabel;
+  const pkgMeta = analysisOrModel.package?.metadata || {};
+  const cm = analysisOrModel.classified_model || analysisOrModel;
+  const candidates = [
+    pkgMeta.description,
+    cm.description,
+    cm.display_name,
+    pkgMeta.display_name,
+    analysisOrModel.display_name,
+  ];
+
+  for (const raw of candidates) {
+    if (!raw || typeof raw !== 'string') continue;
+    let cleaned = raw.trim();
+    if (!cleaned || GENERIC_CDS_WRAPPER_RE.test(cleaned)) continue;
+    cleaned = cleaned.replace(/\s*\([ZIC]_[A-Z0-9_]+\)\s*$/i, '').trim();
+    if (!cleaned) continue;
+    if (TECHNICAL_CDS_RE.test(cleaned)) continue;
+    if (/^[A-Z0-9_]{4,}$/.test(cleaned) && cleaned.includes('_')) continue;
+    return cleaned;
+  }
+  return fallbackLabel;
+}
+
+export function humanizeTechnicalField(raw = '') {
+  const s = String(raw || '').trim();
+  if (!s) return '';
+  let clean = s
+    .replace(/^(ZI_|I_|C_|Z_|CDS_|ZV_)+/i, '')
+    .replace(/_/g, ' ')
+    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+    .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2')
+    .replace(/\bIn\s+(EUR|USD|GBP|INR|JPY|CHF|CAD|AUD|Transaction\s+Currency)\b/gi, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const low = clean.toLowerCase();
+  if (low === 'sold to party') return 'Customer';
+  if (low === 'billed quantity') return 'Sales Volume';
+  if (low === 'net amount') return 'Net Sales Revenue';
+  if (low === 'gross amount') return 'Gross Sales Value';
+  if (low === 'billing document date') return 'Billing Date';
+  if (low === 'calendar year month' || low === 'year month') return 'Month';
+  return clean;
+}
+
+export function resolveBusinessChartTitle(chart = {}, classifiedModel = null) {
+  const rawTitle = String(chart.businessTitle || chart.title || '').trim();
+  const hasTechToken = !rawTitle || /_|[a-z][A-Z]{1,}/.test(rawTitle) && /\b[A-Za-z0-9]*[a-z][A-Z][A-Za-z0-9]{4,}\b/.test(rawTitle);
+  if (rawTitle && !hasTechToken) return rawTitle;
+
+  const fields = classifiedModel?.fields || [];
+  const mObj = fields.find((f) => f.technical_name === chart.measure);
+  const dObj = fields.find((f) => f.technical_name === (chart.dimensions?.[0] || ''));
+  const mLabel = humanizeTechnicalField(mObj?.label || chart.measure || 'Metric');
+  const dLabel = humanizeTechnicalField(dObj?.label || chart.dimensions?.[0] || '');
+  const dLow = String(chart.dimensions?.[0] || '').toLowerCase();
+  const isTime = chart.chart_type === 'line' || chart.chart_type === 'area' || /date|month|year|quarter/.test(dLow);
+
+  if (isTime) {
+    const prefix = dLow.includes('quarter') ? 'Quarterly ' : (dLow.includes('month') || dLow.includes('date') ? 'Monthly ' : '');
+    return `${prefix}${mLabel} Trend`;
+  }
+  if (chart.chart_type === 'donut' || chart.chart_type === 'pie') {
+    return dLabel ? `${mLabel} Distribution by ${dLabel}` : `${mLabel} Composition`;
+  }
+  return dLabel ? `${mLabel} by ${dLabel}` : mLabel;
+}
+

@@ -80,14 +80,17 @@ const CustomChartModal = ({ open, classifiedModel, apiBase = '', onCreate, onClo
         onClick={(e) => e.stopPropagation()}
         style={{
           width: '560px',
-          maxWidth: '95vw',
+          maxWidth: '94vw',
+          maxHeight: '90vh',
+          display: 'flex',
+          flexDirection: 'column',
           background: '#FFFFFF',
           borderRadius: '6px',
           boxShadow: '0 18px 44px rgba(16, 42, 67, 0.24)',
           overflow: 'hidden',
         }}
       >
-        <div style={{ padding: '14px 18px', background: '#102A43', color: '#FFFFFF', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+        <div style={{ padding: '14px 18px', background: '#102A43', color: '#FFFFFF', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexShrink: 0 }}>
           <h3 style={{ margin: 0, fontSize: '0.98rem', display: 'flex', alignItems: 'center', gap: '8px' }}>
             <BarChart3 size={17} /> Create Custom SAC Chart — {classifiedModel.model_id}
           </h3>
@@ -96,7 +99,7 @@ const CustomChartModal = ({ open, classifiedModel, apiBase = '', onCreate, onClo
           </button>
         </div>
 
-        <div style={{ padding: '16px 18px', display: 'flex', flexDirection: 'column', gap: '12px', fontSize: '0.82rem' }}>
+        <div style={{ padding: '16px 18px', display: 'flex', flexDirection: 'column', gap: '12px', fontSize: '0.82rem', overflowY: 'auto', flex: 1, minHeight: 0 }}>
           <label>
             <strong>Chart Title *</strong>
             <input type="text" required className="demo-search" style={{ width: '100%', marginTop: '4px' }} value={form.title} onChange={(e) => setForm({ ...form, title: e.target.value })} placeholder="e.g., Net Revenue by Sales Organization" />
@@ -173,7 +176,7 @@ const CustomChartModal = ({ open, classifiedModel, apiBase = '', onCreate, onClo
           )}
         </div>
 
-        <div style={{ padding: '12px 18px', borderTop: '1px solid #D8E5F1', display: 'flex', justifyContent: 'flex-end', gap: '8px', background: '#F8FAFC' }}>
+        <div style={{ padding: '12px 18px', borderTop: '1px solid #D8E5F1', display: 'flex', justifyContent: 'flex-end', gap: '8px', background: '#F8FAFC', flexShrink: 0 }}>
           <button type="button" className="btn-toggle" onClick={onClose}>Cancel</button>
           <button type="submit" className="btn-generate" disabled={busy}>Create Custom Chart</button>
         </div>

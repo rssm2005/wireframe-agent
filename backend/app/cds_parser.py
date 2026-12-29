@@ -712,23 +712,36 @@ def parse_cds_ddl(ddl_text: str) -> Dict[str, Any]:
             )
 
             if any(v is not None for v in (currency_code, unit_of_measure, agg_default, exc_agg)) or is_columns_axis or is_numeric_expr or is_measure_name:
-                inferred_agg = agg_default or ("AVG" if any(k in name_low for k in ("price", "rate", "ratio", "pct", "percent", "margin")) else "SUM")
+                # Normalize leading '#' from ABAP CDS enum annotations (e.g. '#SUM' -> 'SUM')
+                clean_agg = str(agg_default).strip().lstrip("#").upper() if agg_default else None
+                # Do NOT classify a monetary amount as AVG merely because its name contains 'margin'
+                is_ratio_name = (
+                    not currency_code
+                    and not unit_of_measure
+                    and any(k in name_low for k in ("price", "rate", "ratio", "pct", "percent"))
+                )
+                inferred_agg = clean_agg or ("AVG" if is_ratio_name else "SUM")
+                clean_currency_code = str(currency_code).strip().strip("'") if currency_code else None
+                clean_uom = str(unit_of_measure).strip().strip("'") if unit_of_measure else None
                 measures.append(
                     {
                         "name": el_name,
                         "label": label,
                         "expression": expr,
                         "key": is_key,
-                        "currencyCode": currency_code,
-                        "unitOfMeasure": unit_of_measure,
+                        "currencyCode": clean_currency_code,
+                        "unitOfMeasure": clean_uom,
                         "aggregation": inferred_agg,
                         "exceptionAggregationSteps": exc_agg,
                         "decimals": _ann_get(el_anns, "AnalyticsDetails.query.decimals"),
+                        "annotations": el_anns,
                     }
                 )
                 continue
 
             # Dimension classification (default for non-hidden, non-measure, non-formula)
+            is_currency_dim = _ann_get(el_anns, "Semantics.currencyCode") is True
+            is_uom_dim = _ann_get(el_anns, "Semantics.unitOfMeasure") is True
             dimensions.append(
                 {
                     "name": el_name,
@@ -737,6 +750,9 @@ def parse_cds_ddl(ddl_text: str) -> Dict[str, Any]:
                     "expression": expr,
                     "axis": _ann_get(el_anns, "AnalyticsDetails.query.axis"),
                     "display": _ann_get(el_anns, "AnalyticsDetails.query.display"),
+                    "isCurrencyCode": is_currency_dim,
+                    "isUnitOfMeasure": is_uom_dim,
+                    "annotations": el_anns,
                 }
             )
 

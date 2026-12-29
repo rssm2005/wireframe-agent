@@ -3,6 +3,7 @@ import { Lightbulb, ShieldCheck, Download, ArrowLeft, Info, X } from 'lucide-rea
 import ReactECharts from 'echarts-for-react';
 import {
   resolveModelSemantics,
+  resolveModelDisplayName,
   groupRowsBy,
   sumField,
   avgField,
@@ -12,8 +13,8 @@ import {
   fmtNumber,
   SAC_THEME,
 } from '../../utils/sacDashboardMapper';
-import { getKPIStatus } from '../../utils/kpiSemantics';
-import { evaluateComparison } from '../../utils/comparativeAnalytics';
+import { evaluateComparison, resolveKpiComparisonAndHistory } from '../../utils/comparativeAnalytics';
+import { groupAnalyticalChartsByStoryLayer } from '../../utils/chartLayoutContract';
 import {
   toggleLinkedSelection,
   clearLinkedField,
@@ -193,6 +194,12 @@ const LLMBlueprintDashboard = ({
     return matched ? modelAnalyses[matched] : primaryAnalysis;
   };
 
+  const blueprintModelLabels = useMemo(() => {
+    const ids = blueprint?.source_models || [];
+    const labels = ids.map((id) => resolveModelDisplayName(getAnalysisForModel(id)));
+    return Array.from(new Set(labels)).filter(Boolean);
+  }, [blueprint, modelAnalyses]); // eslint-disable-line react-hooks/exhaustive-deps
+
   const getRows = (modelId, comp = null) => {
     const an = getAnalysisForModel(modelId);
     if (!an) return [];
@@ -228,7 +235,7 @@ const LLMBlueprintDashboard = ({
       const rDim = comp.row_dimensions?.[0] || comp.dimensions?.[0];
       const cDim = comp.column_dimensions?.[0] || comp.dimensions?.[1];
       if (!rDim || !cDim || !m0 || !rows.length) {
-        return <Heatmap title={comp.title} subtitle={comp.subtitle} height={comp.height_px} unavailable={true} unavailableMessage="Required matrix dimensions unavailable." />;
+        return <Heatmap title={comp.title} height={comp.height_px} unavailable={true} unavailableMessage="Required matrix dimensions unavailable." />;
       }
       const allY = Array.from(new Set(rows.map((r) => String(r[rDim] ?? 'N/A'))));
       const allX = Array.from(new Set(rows.map((r) => String(r[cDim] ?? 'N/A'))));
@@ -315,7 +322,7 @@ const LLMBlueprintDashboard = ({
           title={comp.title}
           subtitle={
             [
-              hasYoY ? `${comp.subtitle || ''} • ${curYear} vs ${prevYear}`.replace(/^ • /, '') : comp.subtitle,
+              hasYoY ? `${curYear} vs ${prevYear}` : '',
               comp.conditional_formatting?.legend_label || '',
             ].filter(Boolean).join(' · ')
           }
@@ -397,7 +404,6 @@ const LLMBlueprintDashboard = ({
       return (
         <FitAnalyticalTable
           title={comp.title}
-          subtitle={comp.subtitle}
           height={Math.max(280, comp.height_px || 280)}
           columns={cols}
           rows={tableRows}
@@ -457,7 +463,6 @@ const LLMBlueprintDashboard = ({
       return (
         <ChartCard
           title={comp.title}
-          subtitle={comp.subtitle}
           sacType={comp.chart_type}
           height={comp.height_px}
           interactive={canFilter}
@@ -518,7 +523,6 @@ const LLMBlueprintDashboard = ({
     return (
       <ChartCard
         title={comp.title}
-        subtitle={comp.subtitle}
         sacType={comp.chart_type}
         height={comp.height_px}
         interactive={canFilter}
@@ -537,7 +541,7 @@ const LLMBlueprintDashboard = ({
         <DashboardHeader
           pageTitle={blueprint.dashboard_title}
           currency={currency}
-          modelId={blueprint.source_models?.join(', ')}
+          modelId={blueprintModelLabels.join(', ') || 'CDS Model'}
           isDemo={true}
           recordCount={filteredRows.length}
           onBackToWorkflow={onBack}
@@ -617,7 +621,9 @@ const LLMBlueprintDashboard = ({
           <div className={`sac-canvas density-${blueprint.visual_density || 'balanced'}`}>
             <div className="sac-page-heading-bar">
               <h1 className="sac-page-title">{blueprint.dashboard_title}</h1>
-              <span className="sac-page-subtitle">{blueprint.dashboard_subtitle}</span>
+              <span className="sac-page-subtitle">
+                Model: {blueprintModelLabels.join(', ') || 'CDS Model'}
+              </span>
             </div>
 
             <DynamicLLMFilterBar
@@ -702,56 +708,31 @@ const LLMBlueprintDashboard = ({
               <KPIGrid count={blueprint.kpis.length}>
                 {blueprint.kpis.map((kpi) => {
                   const rows = getRows(kpi.source_model_id, kpi);
-                  const val = evaluateKpiOnRows(rows, kpi);
                   const isPctKpi = kpi.number_format === 'percent' || (String(kpi.title || '').toLowerCase().includes('margin') && String(kpi.title || '').toLowerCase().includes('%'));
                   const isIntKpi = kpi.number_format === 'integer' || (String(kpi.aggregation || '').toUpperCase() === 'COUNT_DISTINCT');
-                  const fmt = val === null
-                    ? 'Unavailable'
-                    : isPctKpi
-                      ? `${val.toFixed(1)}%`
-                      : isIntKpi
-                        ? fmtNumber(Math.round(val))
-                        : kpi.number_format === 'days'
-                          ? `${val.toFixed(1)} d`
-                          : fmtCompactCurrency(val, currency);
+                  const fmtKpiNum = (v) => (
+                    v === null || v === undefined
+                      ? 'Unavailable'
+                      : isPctKpi
+                        ? `${v.toFixed(1)}%`
+                        : isIntKpi
+                          ? fmtNumber(Math.round(v))
+                          : kpi.number_format === 'days'
+                            ? `${v.toFixed(1)} d`
+                            : fmtCompactCurrency(v, currency)
+                  );
 
-                  const ymField = resolveModelSemantics(modelAnalyses[kpi.source_model_id]?.classified_model, { kpis: [] }).d.yearMonthDim?.technical_name;
-                  let hist = [];
-                  let momCmp = null;
-                  if (ymField && rows.length) {
-                    const g = groupRowsBy(rows, ymField);
-                    const sortedKeys = Array.from(g.keys()).sort();
-                    hist = sortedKeys.map((k) => evaluateKpiOnRows(g.get(k), kpi)).filter((n) => Number.isFinite(n));
-                    if (hist.length >= 2) {
-                      momCmp = evaluateComparison(kpi.title, hist[hist.length - 1], hist[hist.length - 2], { isPercentage: isPctKpi });
-                    }
-                  }
-                  let yoyCmp = null;
-                  if (rows.length && rows[0]?.CalendarYear !== undefined) {
-                    const yg = groupRowsBy(rows, 'CalendarYear');
-                    const yKeys = Array.from(yg.keys()).sort();
-                    if (yKeys.length >= 2) {
-                      const cy = evaluateKpiOnRows(yg.get(yKeys[yKeys.length - 1]), kpi);
-                      const py = evaluateKpiOnRows(yg.get(yKeys[yKeys.length - 2]), kpi);
-                      yoyCmp = evaluateComparison(kpi.title, cy, py, { isPercentage: isPctKpi });
-                    }
-                  }
-                  const statusObj = (momCmp?.hasComparison || yoyCmp?.hasComparison)
-                    ? getKPIStatus(
-                        {
-                          direction: (momCmp?.direction || yoyCmp?.direction) === 'lower_is_better' ? 'lower_is_better' : 'higher_is_better',
-                          varianceUnit: isPctKpi ? 'pp' : '%',
-                          decimals: 1,
-                        },
-                        yoyCmp?.hasComparison ? evaluateKpiOnRows(groupRowsBy(rows, 'CalendarYear').get(Array.from(groupRowsBy(rows, 'CalendarYear').keys()).sort().slice(-1)[0]), kpi) : hist[hist.length - 1],
-                        yoyCmp?.hasComparison ? evaluateKpiOnRows(groupRowsBy(rows, 'CalendarYear').get(Array.from(groupRowsBy(rows, 'CalendarYear').keys()).sort().slice(-2)[0]), kpi) : hist[hist.length - 2],
-                      )
-                    : null;
-
-                  const cmpParts = [];
-                  if (momCmp?.hasComparison) cmpParts.push(`${momCmp.label} MoM`);
-                  if (yoyCmp?.hasComparison) cmpParts.push(`${yoyCmp.label} YoY`);
-                  const cmpText = cmpParts.length ? cmpParts.join(' · ') : `${kpi.source_model_id} • ${rows.length} rows`;
+                  const modelAnalysis = modelAnalyses[kpi.source_model_id];
+                  const kpiSem = resolveModelSemantics(modelAnalysis?.classified_model, { kpis: [] });
+                  const { displayVal, cmpLabel, statusObj, hist } = resolveKpiComparisonAndHistory({
+                    rows,
+                    kpiName: kpi.title,
+                    evalFn: (rSet) => evaluateKpiOnRows(rSet, kpi),
+                    fmtFn: fmtKpiNum,
+                    sem: kpiSem,
+                    classifiedModel: modelAnalysis?.classified_model,
+                  });
+                  const fmt = fmtKpiNum(displayVal);
 
                   return (
                     <KPICard
@@ -759,46 +740,106 @@ const LLMBlueprintDashboard = ({
                       title={kpi.title}
                       value={fmt}
                       unit={kpi.subtitle || ''}
-                      comparison={cmpText}
+                      comparison={cmpLabel}
                       status={statusObj}
                       historicalValues={hist}
-                      unavailable={val === null}
-                      tooltip={`${kpi.selection_rationale || kpi.title}${cmpParts.length ? ` | ${cmpParts.join(' | ')}` : ''}`}
+                      unavailable={displayVal === null}
+                      tooltip={`${kpi.selection_rationale || kpi.title}${cmpLabel ? ` | ${cmpLabel}` : ''}`}
                     />
                   );
                 })}
               </KPIGrid>
             )}
 
-            {/* Dynamic LLM-Defined Executive Sections (Row 1: 2 charts, Row 2: 3 charts; supporting tables on demand) */}
-            {(blueprint.sections || [])
-              .filter((s) => showDetailTables || s.section_purpose !== 'supporting_detail')
-              .map((section) => (
-              <section key={section.section_id} style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', flexWrap: 'wrap', gap: '4px 12px', padding: '0 2px' }}>
-                  <h2 style={{ margin: 0, fontSize: '0.98rem', fontWeight: 600, color: '#12345A' }}>{section.section_title}</h2>
-                  {showRationale && (
-                    <span style={{ fontSize: '0.67rem', color: '#64748B' }}>{section.layout_rationale}</span>
-                  )}
-                </div>
-                <div className={`sac-custom-chart-grid spacing-${blueprint.spacing_intent || 'standard'}`}>
-                  {section.components.map((comp) => (
-                    <div
-                      key={comp.component_id}
-                      className={`sac-llm-grid-item emphasis-${comp.card_emphasis || 'standard'}`}
-                      data-importance={comp.component_importance || 'standard'}
-                      style={{
-                        '--llm-col-d': comp.responsive_behavior?.desktop || comp.col_span,
-                        '--llm-col-t': comp.responsive_behavior?.tablet || (comp.col_span >= 8 ? 2 : 1),
-                        '--llm-col-m': comp.responsive_behavior?.mobile || 1,
-                      }}
-                    >
-                      {renderComponent(comp)}
-                    </div>
+            {/* Unified 2+3 Executive Chart Layout (Row 1: 2 Primary 62%/38%, Row 2: 3 Supporting equal) */}
+            {(() => {
+              const allSections = blueprint.sections || [];
+              const analyticalComps = allSections
+                .filter((s) => s.section_purpose !== 'supporting_detail')
+                .flatMap((s) => s.components || []);
+              const {
+                primaryCharts: primaryComps,
+                supportingCharts: supportingComps,
+                diagnostics: chartDiag,
+              } = groupAnalyticalChartsByStoryLayer(analyticalComps, {
+                getChartType: (comp) => comp?.component_type || '',
+                getStoryLayer: (comp) => comp?.story_layer || null,
+              });
+              const detailSections = showDetailTables
+                ? allSections.filter((s) => s.section_purpose === 'supporting_detail')
+                : [];
+              return (
+                <>
+                  <div className="sac-analytical-chart-rows">
+                    {!chartDiag.isComplete && chartDiag.message && (
+                      <div
+                        data-testid="chart-contract-diagnostic"
+                        style={{
+                          padding: '6px 10px',
+                          background: '#FEF9EC',
+                          border: '1px solid #F3D999',
+                          borderRadius: '6px',
+                          fontSize: '0.72rem',
+                          color: '#7A5410',
+                        }}
+                      >
+                        {chartDiag.message}
+                      </div>
+                    )}
+                    {primaryComps.length > 0 && (
+                      <div
+                        className={`sac-primary-chart-row${primaryComps.length === 1 ? ' single-chart' : ''}`}
+                        data-testid="primary-chart-row"
+                      >
+                        {primaryComps.map((comp) => (
+                          <div key={comp.component_id} className="sac-dashboard-chart-cell">
+                            {renderComponent(comp)}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                    {supportingComps.length > 0 && (
+                      <div
+                        className="sac-supporting-chart-row"
+                        data-testid="supporting-chart-row"
+                      >
+                        {supportingComps.map((comp) => (
+                          <div key={comp.component_id} className="sac-dashboard-chart-cell">
+                            {renderComponent(comp)}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                  {detailSections.map((section) => (
+                    <section key={section.section_id} style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', flexWrap: 'wrap', gap: '4px 12px', padding: '0 2px' }}>
+                        <h2 style={{ margin: 0, fontSize: '0.98rem', fontWeight: 600, color: '#12345A' }}>{section.section_title}</h2>
+                        {showRationale && (
+                          <span style={{ fontSize: '0.67rem', color: '#64748B' }}>{section.layout_rationale}</span>
+                        )}
+                      </div>
+                      <div className={`sac-custom-chart-grid spacing-${blueprint.spacing_intent || 'standard'}`}>
+                        {section.components.map((comp) => (
+                          <div
+                            key={comp.component_id}
+                            className={`sac-llm-grid-item emphasis-${comp.card_emphasis || 'standard'}`}
+                            data-importance={comp.component_importance || 'standard'}
+                            style={{
+                              '--llm-col-d': comp.responsive_behavior?.desktop || comp.col_span,
+                              '--llm-col-t': comp.responsive_behavior?.tablet || (comp.col_span >= 8 ? 2 : 1),
+                              '--llm-col-m': comp.responsive_behavior?.mobile || 1,
+                            }}
+                          >
+                            {renderComponent(comp)}
+                          </div>
+                        ))}
+                      </div>
+                    </section>
                   ))}
-                </div>
-              </section>
-            ))}
+                </>
+              );
+            })()}
 
             <DashboardFooter
               pageNum={1}

@@ -12,9 +12,33 @@ G. SAC compatibility matrix (native | limited | manual | unsupported)
 """
 
 from __future__ import annotations
+from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 from pydantic import BaseModel, Field
 
+from agents.blueprint_schema import (
+    DesignSystemTheme,
+    LayoutSpec,
+    build_field_registry_from_models,
+)
+from agents.blueprint_validator import (
+    build_widget_execution_contract,
+    normalize_global_filters,
+    score_blueprint_quality,
+    validate_sac_blueprint,
+)
+from agents.calculated_measures import derive_calculated_measures
+from agents.sac_story_construction import (
+    PageConfigurationSpec,
+    StoryInitializationSpec,
+    ThemeConfigurationSpec,
+    build_input_controls_spec,
+    build_model_selection_spec,
+    build_story_construction_plan,
+    build_story_objects_spec,
+    enrich_widget_tri_spec,
+    get_sac_property_capabilities,
+)
 from agents.classifier import ClassifiedModel
 from agents.kpi_recommender import KpiRecommendation
 from agents.wireframe_builder import DashboardFilterSpec, WireframeResponse
@@ -77,6 +101,161 @@ class SACBlueprintGenerator:
                 "borderColor": "#1769C2",
                 "leftBorderColor": "#2491E8",
                 "boxShadow": "0 4px 14px rgba(0, 112, 192, 0.13)",
+            },
+        }
+
+    @staticmethod
+    def build_chart_builder_config(
+        chart_type: str,
+        measures: List[str],
+        dimensions: List[str],
+        filters: Optional[List[str]] = None,
+        aggregation: str = "SUM",
+        sorting: str = "DESC",
+        ranking: Optional[Dict[str, Any]] = None,
+        calculated_measures: Optional[List[str]] = None,
+        drill_down_dimensions: Optional[List[str]] = None,
+        hierarchies: Optional[List[str]] = None,
+        data_labels: bool = False,
+        legend_visible: bool = True,
+        legend_position: str = "top",
+        reference_lines: Optional[List[Dict[str, Any]]] = None,
+        comparison_measures: Optional[List[str]] = None,
+    ) -> Dict[str, Any]:
+        """Build structured SAC Builder configuration for an individual chart."""
+        return {
+            "chartType": chart_type,
+            "primaryMeasure": measures[0] if measures else None,
+            "secondaryMeasures": measures[1:] if len(measures) > 1 else [],
+            "dimensions": list(dimensions),
+            "categoryAxis": dimensions[0] if dimensions else None,
+            "valueAxis": measures[0] if measures else None,
+            "series": list(measures),
+            "colorDimension": dimensions[1] if len(dimensions) > 1 else (dimensions[0] if dimensions else None),
+            "filters": list(filters or []),
+            "sorting": {"field": measures[0] if measures else (dimensions[0] if dimensions else None), "direction": sorting},
+            "ranking": ranking,
+            "aggregation": aggregation,
+            "calculatedMeasures": list(calculated_measures or []),
+            "drillDownDimensions": list(drill_down_dimensions or dimensions[1:]),
+            "hierarchies": list(hierarchies or []),
+            "dataLabels": {"visible": data_labels, "position": "top"},
+            "legend": {"visible": legend_visible, "position": legend_position},
+            "referenceLines": list(reference_lines or []),
+            "comparisonMeasures": list(comparison_measures or []),
+        }
+
+    @staticmethod
+    def build_chart_styling_config(
+        title: str,
+        subtitle: str = "",
+        width: int = 696,
+        height: int = 240,
+        measures: Optional[List[str]] = None,
+        dimensions: Optional[List[str]] = None,
+        primary_color: str = "#1769C2",
+        background_color: str = "#FFFFFF",
+        title_color: str = "#1769C2",
+        title_font_size: int = 14,
+        axis_color: str = "#657C93",
+        legend_visible: bool = True,
+        legend_position: str = "top",
+        data_labels_visible: bool = False,
+        number_format: str = "compact",
+        decimal_precision: int = 2,
+        border_radius: int = 4,
+    ) -> Dict[str, Any]:
+        """Build independent, complete HEX-based SAC Styling configuration for an individual chart."""
+        palette = [primary_color, "#8DBCE8", "#163A5F", "#45A1D9", "#A8D5F2", "#5B83B4"]
+        meas_list = measures or ["Primary Measure"]
+        return {
+            "general": {
+                "chartBackgroundColor": background_color,
+                "plotBackgroundColor": "#FFFFFF",
+                "borderColor": "#D8E5F1",
+                "borderWidth": 1,
+                "borderRadius": border_radius,
+                "padding": {"top": 12, "right": 14, "bottom": 12, "left": 14},
+                "width": width,
+                "height": height,
+            },
+            "title": {
+                "visible": True,
+                "text": title,
+                "fontFamily": "Inter, IBM Plex Sans, sans-serif",
+                "fontSize": title_font_size,
+                "fontWeight": 600,
+                "fontStyle": "normal",
+                "color": title_color,
+                "alignment": "left",
+            },
+            "subtitle": {
+                "visible": bool(subtitle),
+                "text": subtitle,
+                "fontFamily": "Inter, IBM Plex Sans, sans-serif",
+                "fontSize": 11,
+                "fontWeight": 400,
+                "color": "#657C93",
+            },
+            "axes": {
+                "xAxisTitle": dimensions[0] if dimensions else "",
+                "yAxisTitle": meas_list[0] if meas_list else "",
+                "axisTitleFontFamily": "Inter, IBM Plex Sans, sans-serif",
+                "axisTitleFontSize": 11,
+                "axisTitleFontWeight": 600,
+                "axisTitleColor": axis_color,
+                "tickLabelFontFamily": "Inter, IBM Plex Sans, sans-serif",
+                "tickLabelFontSize": 11,
+                "tickLabelFontWeight": 400,
+                "tickLabelColor": axis_color,
+                "axisLineColor": "#CBD5E1",
+                "gridlineColor": "#E2ECF5",
+                "gridlineWidth": 1,
+                "numberFormat": number_format,
+                "min": None,
+                "max": None,
+            },
+            "dataLabels": {
+                "visible": data_labels_visible,
+                "position": "top",
+                "fontFamily": "Inter, IBM Plex Sans, sans-serif",
+                "fontSize": 10,
+                "fontWeight": 600,
+                "color": "#20364D",
+                "numberFormat": number_format,
+                "decimalPrecision": decimal_precision,
+            },
+            "legend": {
+                "visible": legend_visible,
+                "position": legend_position,
+                "alignment": "center",
+                "fontFamily": "Inter, IBM Plex Sans, sans-serif",
+                "fontSize": 11,
+                "fontWeight": 500,
+                "color": "#657C93",
+            },
+            "series": [
+                {
+                    "name": m_name,
+                    "color": palette[i % len(palette)],
+                    "borderColor": palette[i % len(palette)],
+                    "borderWidth": 1,
+                    "lineWidth": 2,
+                    "markerType": "circle",
+                    "markerSize": 6,
+                    "fillOpacity": 0.9,
+                }
+                for i, m_name in enumerate(meas_list)
+            ],
+            "tooltip": {
+                "visible": True,
+                "backgroundColor": "#FFFFFF",
+                "textColor": "#20364D",
+                "fontFamily": "Inter, IBM Plex Sans, sans-serif",
+                "fontSize": 11,
+                "displayFields": list(dimensions or []) + list(meas_list),
+                "numberFormat": number_format,
+                "decimalPrecision": decimal_precision,
             },
         }
 
@@ -194,6 +373,34 @@ class SACBlueprintGenerator:
                     "chartSubtitle": kpi.unit or kpi.currency_field or "",
                 },
                 "style": self._kpi_style(),
+                "kpiConfig": {
+                    "kpiCategory": "percentage" if kpi.format_hint == "percent" else ("currency" if kpi.format_hint == "currency" else ("count" if kpi.aggregation in ("COUNT", "COUNT_DISTINCT") else "absolute")),
+                    "prefix": "",
+                    "suffix": "%" if kpi.format_hint == "percent" else "",
+                    "conditionalFormatting": {"positiveColor": "#13865C", "negativeColor": "#D04452", "neutralColor": "#718096"},
+                    "thresholds": [],
+                    "comparison": {
+                        "available": bool(kpi.intelligence_decision and kpi.intelligence_decision.comparison_meaningful),
+                        "comparisonMeasure": kpi.intelligence_decision.comparison_metric if kpi.intelligence_decision else None,
+                    },
+                    "target": None,
+                    "variance": {"available": False},
+                    "businessDirection": kpi.intelligence_decision.business_direction if kpi.intelligence_decision else "unclassified",
+                    "trendRepresentation": kpi.intelligence_decision.trend_representation if kpi.intelligence_decision else "arrow_with_pct",
+                    "semanticColorRule": kpi.intelligence_decision.semantic_color_rule if kpi.intelligence_decision else {},
+                    "businessInterpretation": kpi.intelligence_decision.business_interpretation if kpi.intelligence_decision else "",
+                    "llmDecision": kpi.intelligence_decision.model_dump() if kpi.intelligence_decision else None,
+                    "comparisonContract": ex.get("comparison_contract"),
+                    "validationStatus": kpi.validation_status,
+                },
+                "executionContract": build_widget_execution_contract(
+                    widget_id=kpi.kpi_id,
+                    widget_type="KPI",
+                    source_model=model.model_id,
+                    measures=kpi.source_measures or [kpi.source_measure],
+                    dimensions=kpi.suitable_dimensions,
+                    aggregation=kpi.aggregation,
+                ),
                 "sacCompatibility": {
                     "status": "native",
                     "sacWidgetId": "numeric_point",
@@ -231,8 +438,12 @@ class SACBlueprintGenerator:
                 dims = w.get("bindings", {}).get("dimensions", [])
                 meas = w.get("bindings", {}).get("measures", [])
                 w_title = w.get("title") or f"{', '.join(meas) or 'Metric'} by {', '.join(dims) or 'Category'}"
+                ranking_cfg = {"topN": 10} if len(dims) == 1 and resolved_type == "bar_column" else None
+                legend_vis = len(meas) > 1 or resolved_type in ("donut", "pie", "stacked_bar_column")
+                legend_pos = "right" if resolved_type in ("donut", "pie") else "top"
+                data_lbls = resolved_type in ("donut", "pie", "waterfall")
 
-                widgets_bp.append({
+                widget_entry: Dict[str, Any] = {
                     "widgetId": w.get("id") or f"w_{p_idx}_{w_idx}",
                     "widgetName": w_title,
                     "widgetType": "Table" if resolved_type == "table" else "Chart",
@@ -257,7 +468,7 @@ class SACBlueprintGenerator:
                         "formula": None,
                         "filters": [f.field for f in filters[:4]],
                         "sorting": {"field": meas[0] if meas else (dims[0] if dims else None), "direction": "DESC"},
-                        "ranking": {"topN": 10} if len(dims) == 1 and resolved_type == "bar_column" else None,
+                        "ranking": ranking_cfg,
                         "currency": next((m.currency_field for m in model.measures if m.technical_name in meas and m.currency_field), None),
                         "unit": next((m.unit or m.unit_field for m in model.measures if m.technical_name in meas and (m.unit or m.unit_field)), None),
                         "decimalPrecision": 2,
@@ -265,6 +476,28 @@ class SACBlueprintGenerator:
                         "timeDimension": next((d for d in dims if any(td.technical_name == d for td in model.time_dimensions)), None),
                         "comparisonPeriod": None,
                     },
+                    "builderConfig": self.build_chart_builder_config(
+                        chart_type=resolved_type,
+                        measures=meas,
+                        dimensions=dims,
+                        filters=[f.field for f in filters[:4]],
+                        aggregation="SUM",
+                        sorting="DESC",
+                        ranking=ranking_cfg,
+                        data_labels=data_lbls,
+                        legend_visible=legend_vis,
+                        legend_position=legend_pos,
+                    ),
+                    "styling": self.build_chart_styling_config(
+                        title=w_title,
+                        width=w_width,
+                        height=w_height,
+                        measures=meas,
+                        dimensions=dims,
+                        legend_visible=legend_vis,
+                        legend_position=legend_pos,
+                        data_labels_visible=data_lbls,
+                    ),
                     "chartConfig": {
                         "sacChartType": sac_meta.sac_name if sac_meta else resolved_type,
                         "sacWidgetId": resolved_type,
@@ -275,9 +508,9 @@ class SACBlueprintGenerator:
                         "dimensions": dims,
                         "aggregation": "SUM",
                         "sorting": "DESC",
-                        "dataLabels": resolved_type in ("donut", "pie", "waterfall"),
-                        "legendVisible": len(meas) > 1 or resolved_type in ("donut", "pie", "stacked_bar_column"),
-                        "legendPosition": "right" if resolved_type in ("donut", "pie") else "top",
+                        "dataLabels": data_lbls,
+                        "legendVisible": legend_vis,
+                        "legendPosition": legend_pos,
                         "tooltipConfig": {"trigger": "axis" if resolved_type != "donut" else "item", "backgroundColor": "#FFFFFF", "borderColor": "#1769C2"},
                         "axisTitles": {"x": dims[0] if dims else "", "y": meas[0] if meas else ""},
                         "axisFormatting": "compact",
@@ -287,6 +520,15 @@ class SACBlueprintGenerator:
                         "chartSubtitle": f"{model.model_id}",
                     },
                     "style": self._chart_style(),
+                    "executionContract": build_widget_execution_contract(
+                        widget_id=w.get("id") or f"w_{p_idx}_{w_idx}",
+                        widget_type="Table" if resolved_type == "table" else "Chart",
+                        source_model=model.model_id,
+                        measures=meas,
+                        dimensions=dims,
+                        aggregation="SUM",
+                        chart_type=resolved_type,
+                    ),
                     "sacCompatibility": {
                         "status": "limited" if was_remapped else "native",
                         "sacWidgetId": resolved_type,
@@ -298,17 +540,72 @@ class SACBlueprintGenerator:
                             f"Set Dimension(s): {', '.join(dims) or 'None'} | Measure(s): {', '.join(meas) or 'None'}.",
                         ],
                     },
-                })
+                }
+                if resolved_type == "table":
+                    clean_meas = [m for m in meas if m not in dims]
+                    all_cols = dims + clean_meas
+                    widget_entry["tableConfig"] = {
+                        "dimensions": dims,
+                        "measures": clean_meas,
+                        "columnOrder": all_cols,
+                        "columnVisibility": {c: True for c in all_cols},
+                        "columnWidths": {c: 140 for c in all_cols},
+                        "drillDown": dims[1:],
+                        "sorting": {"field": clean_meas[0] if clean_meas else (dims[0] if dims else None), "direction": "DESC"},
+                        "conditionalFormatting": {"enabled": True, "positiveColor": "#13865C", "negativeColor": "#D04452"},
+                        "numberFormat": "compact",
+                        "currencyAndUnitFormats": {"currency": widget_entry["dataBinding"]["currency"], "unit": widget_entry["dataBinding"]["unit"]},
+                        "totals": {"showTotalRow": True, "showSubtotals": False},
+                        "fontFamily": "Inter, IBM Plex Sans, sans-serif",
+                        "headerColor": "#102A43",
+                        "rowColor": "#20364D",
+                        "width": w_width,
+                        "height": w_height,
+                        "sacCompatibility": widget_entry["sacCompatibility"],
+                    }
+                widgets_bp.append(widget_entry)
 
-        return {
+        calculated_measures_bp = [cm.model_dump() for cm in derive_calculated_measures(model)]
+        data_model_registry = build_field_registry_from_models([model]).model_dump()
+        layout_spec = LayoutSpec(
+            canvasWidth=self.CANVAS_WIDTH,
+            canvasHeight=self.CANVAS_HEIGHT,
+            pageNavigation=SAC_PAGES_META,
+        ).model_dump()
+        design_system = DesignSystemTheme().model_dump()
+        normalized_filters = normalize_global_filters(filters, model.model_id, {model.model_id: model})
+        tri_widgets = [enrich_widget_tri_spec(w, idx) for idx, w in enumerate(widgets_bp)]
+        story_name = f"{model.display_name} — Enterprise SAC Dashboard"
+        story_init = StoryInitializationSpec(
+            storyName=story_name,
+            storyDescription=f"SAC-compatible dashboard blueprint generated from SAP CDS Consumption View {model.model_id}.",
+            storyPageCreation=[p["title"] for p in SAC_PAGES_META],
+        )
+        model_sel = build_model_selection_spec([model])
+        page_cfg = PageConfigurationSpec(canvasDimensions={"width": self.CANVAS_WIDTH, "height": self.CANVAS_HEIGHT})
+        theme_cfg = ThemeConfigurationSpec()
+        input_controls = build_input_controls_spec(normalized_filters)
+        story_objects = build_story_objects_spec(story_name, model.display_name)
+        story_plan = build_story_construction_plan(story_init, model_sel, tri_widgets, input_controls, story_objects)
+
+        bp_out = {
             "blueprintVersion": self.BLUEPRINT_VERSION,
             "sacRegistryVersion": SAC_REGISTRY_VERSION,
+            "storyInitialization": story_init.model_dump(),
+            "modelSelection": model_sel.model_dump(),
+            "pageConfiguration": page_cfg.model_dump(),
+            "themeConfiguration": theme_cfg.model_dump(),
+            "inputControls": input_controls,
+            "storyObjects": story_objects,
+            "capabilityRegistry": get_sac_property_capabilities(),
+            "storyConstructionPlan": story_plan.model_dump(),
             "dashboard": {
                 "dashboardId": f"sac_bp_{model.model_id.lower()}",
-                "dashboardName": f"{model.display_name} — Enterprise SAC Dashboard",
-                "description": f"SAC-compatible dashboard blueprint generated from SAP CDS Consumption View {model.model_id}.",
+                "dashboardName": story_name,
+                "description": story_init.storyDescription,
                 "sourceCdsView": model.display_name,
                 "sourceTechnicalName": model.model_id,
+                "createdAt": datetime.now(timezone.utc).isoformat(),
                 "canvasWidth": self.CANVAS_WIDTH,
                 "canvasHeight": self.CANVAS_HEIGHT,
                 "gridLayout": {"columns": 12, "gutterPx": 8, "kpiRowHeightPx": 90},
@@ -318,10 +615,15 @@ class SACBlueprintGenerator:
                 "theme": "Royal Blue Enterprise (PowerPoint SAC Reference)",
                 "pageNavigation": SAC_PAGES_META,
                 "globalFilters": [f.model_dump() for f in filters],
-                "widgetCount": len(widgets_bp),
+                "widgetCount": len(tri_widgets),
                 "blueprintVersion": self.BLUEPRINT_VERSION,
             },
-            "widgets": widgets_bp,
+            "globalFiltersNormalized": normalized_filters,
+            "dataModel": data_model_registry,
+            "layout": layout_spec,
+            "designSystem": design_system,
+            "calculatedMeasures": calculated_measures_bp,
+            "widgets": tri_widgets,
             "sacCompatibilitySummary": {
                 "nativeCount": sum(1 for w in widgets_bp if w["sacCompatibility"]["status"] == "native"),
                 "limitedCount": sum(1 for w in widgets_bp if w["sacCompatibility"]["status"] == "limited"),
@@ -330,3 +632,8 @@ class SACBlueprintGenerator:
                 "importDisclaimer": "This JSON is an internal SAC Builder Blueprint specification. Individual SAC tenants require story creation via SAC UI or authorized Story REST API.",
             },
         }
+        val_res = validate_sac_blueprint(bp_out, {model.model_id: model})
+        q_score = score_blueprint_quality(bp_out, val_res)
+        bp_out["validationResult"] = val_res.model_dump()
+        bp_out["qualityScore"] = q_score.model_dump()
+        return bp_out

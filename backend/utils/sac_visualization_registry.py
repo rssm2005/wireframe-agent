@@ -33,6 +33,7 @@ class SACWidgetDefinition:
     supports_top_n: bool
     supports_dual_axis: bool
     verified_native_sac: bool = True
+    implementation_status: str = "implemented"  # implemented | planned
     notes: str = ""
 
 
@@ -192,6 +193,7 @@ SAC_VERIFIED_WIDGETS: Dict[str, SACWidgetDefinition] = {
         supports_comparison_series=False,
         supports_top_n=False,
         supports_dual_axis=False,
+        implementation_status="planned",
         notes="Native SAC Bubble chart for 2–3 correlated measures.",
     ),
     "waterfall": SACWidgetDefinition(
@@ -205,6 +207,7 @@ SAC_VERIFIED_WIDGETS: Dict[str, SACWidgetDefinition] = {
         supports_comparison_series=False,
         supports_top_n=False,
         supports_dual_axis=False,
+        implementation_status="planned",
         notes="Native SAC Waterfall chart for positive/negative bridge breakdowns.",
     ),
     "numeric_point": SACWidgetDefinition(
@@ -231,6 +234,7 @@ SAC_VERIFIED_WIDGETS: Dict[str, SACWidgetDefinition] = {
         supports_comparison_series=True,
         supports_top_n=True,
         supports_dual_axis=False,
+        implementation_status="planned",
         notes="Native SAC Bullet chart for actual vs target/threshold comparison.",
     ),
     "heat_map": SACWidgetDefinition(
@@ -358,11 +362,27 @@ def resolve_sac_chart_type(
     return resolved, remapped, reason
 
 
+def get_capability_registry() -> Dict[str, Any]:
+    """Return implemented vs planned SAC visualization capabilities."""
+    implemented = {k: asdict(v) for k, v in SAC_VERIFIED_WIDGETS.items() if v.implementation_status == "implemented"}
+    planned = {k: asdict(v) for k, v in SAC_VERIFIED_WIDGETS.items() if v.implementation_status != "implemented"}
+    planned.setdefault("treemap", {"id": "treemap", "sac_name": "Treemap", "sac_category": "distribution", "implementation_status": "planned"})
+    planned.setdefault("cross_tab", {"id": "cross_tab", "sac_name": "Cross-Tab", "sac_category": "table", "implementation_status": "planned"})
+    return {
+        "registry_version": REGISTRY_VERSION,
+        "implemented": implemented,
+        "planned": planned,
+        "implemented_ids": sorted(implemented.keys()),
+        "planned_ids": sorted(planned.keys()),
+    }
+
+
 def get_registry_catalog() -> Dict[str, Any]:
     return {
         "registry_version": REGISTRY_VERSION,
         "policy": "strict_native_sac_only",
         "allowed_widgets": {k: asdict(v) for k, v in SAC_VERIFIED_WIDGETS.items()},
+        "capabilities": get_capability_registry(),
         "disallowed_remaps": {
             k: {"remapped_to": target, "reason": rsn}
             for k, (target, rsn) in DISALLOWED_OR_ALIAS_REMAPS.items()

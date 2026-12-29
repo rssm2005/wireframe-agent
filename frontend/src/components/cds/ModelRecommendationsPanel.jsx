@@ -1,7 +1,19 @@
 import { useState } from 'react';
 import {
-  Sparkles, BarChart3, Plus, CheckSquare, Square, Pencil, Trash2, ArrowUp, ArrowDown, Loader2, LayoutDashboard,
+  Sparkles, BarChart3, Filter, Plus, CheckSquare, Square, Pencil, Trash2, ArrowUp, ArrowDown, Loader2, LayoutDashboard, X,
 } from 'lucide-react';
+import { groupAnalyticalChartsByStoryLayer } from '../../utils/chartLayoutContract';
+
+const FILTER_CONTROL_OPTIONS = [
+  { id: 'year_selector', label: 'Year Selector' },
+  { id: 'month_selector', label: 'Month Selector' },
+  { id: 'date_range', label: 'Date Range Picker' },
+  { id: 'multi_select_dropdown', label: 'Multi-Select Dropdown' },
+  { id: 'searchable_multi_select', label: 'Searchable Multi-Select' },
+  { id: 'searchable_lazy_select', label: 'Searchable Lazy Selector' },
+  { id: 'geo_selector', label: 'Geographic Selector' },
+  { id: 'boolean_toggle', label: 'Boolean Toggle' },
+];
 
 const SAC_CHART_OPTIONS = [
   { id: 'bar_column', label: 'Bar / Column' },
@@ -12,7 +24,6 @@ const SAC_CHART_OPTIONS = [
   { id: 'donut', label: 'Donut' },
   { id: 'pie', label: 'Pie' },
   { id: 'waterfall', label: 'Waterfall' },
-  { id: 'table', label: 'Analytical Table' },
 ];
 
 const ModelRecommendationsPanel = ({
@@ -20,8 +31,13 @@ const ModelRecommendationsPanel = ({
   modelAnalyses = {},
   acceptedKpiIdsByModel = {},
   acceptedChartIdsByModel = {},
+  acceptedFilterIdsByModel = {},
   onToggleKpi,
   onToggleChart,
+  onToggleFilter,
+  onUpdateFilter,
+  onRemoveFilter,
+  onUndoRemoveFilter,
   onEditKpi,
   onOpenCustomKpi,
   onOpenCustomChart,
@@ -33,13 +49,17 @@ const ModelRecommendationsPanel = ({
   isGenerating = false,
 }) => {
   const [activeTabId, setActiveTabId] = useState(() => selectedModelIds[0] || '');
+  const [editingFilter, setEditingFilter] = useState(null);
+  const [lastRemovedFilter, setLastRemovedFilter] = useState(null);
 
   const currentModelId = selectedModelIds.includes(activeTabId) ? activeTabId : (selectedModelIds[0] || '');
   const analysis = modelAnalyses[currentModelId];
   const kpis = analysis?.scored_kpis || [];
   const charts = analysis?.recommended_charts || [];
+  const filters = analysis?.recommended_filters || [];
   const acceptedKpis = acceptedKpiIdsByModel[currentModelId] || new Set();
   const acceptedCharts = acceptedChartIdsByModel[currentModelId] || new Set();
+  const acceptedFilters = acceptedFilterIdsByModel[currentModelId] || new Set();
   const measures = (analysis?.classified_model?.measures || []).filter((m) => !m.is_hidden);
   const dims = (analysis?.classified_model?.time_dimensions || []).concat(analysis?.classified_model?.dimensions || []).filter((d) => !d.is_hidden);
 
@@ -73,6 +93,7 @@ const ModelRecommendationsPanel = ({
             const isSel = mid === currentModelId;
             const kCnt = (acceptedKpiIdsByModel[mid] || new Set()).size;
             const cCnt = (acceptedChartIdsByModel[mid] || new Set()).size;
+            const fCnt = (acceptedFilterIdsByModel[mid] || new Set()).size;
             return (
               <button
                 key={mid}
@@ -89,7 +110,7 @@ const ModelRecommendationsPanel = ({
                   cursor: 'pointer',
                 }}
               >
-                Model {String.fromCharCode(65 + i)}: {mid} ({kCnt} KPI · {cCnt} Chart)
+                Model {String.fromCharCode(65 + i)}: {mid} ({kCnt} KPI · {cCnt} Chart · {fCnt} Filter)
               </button>
             );
           })}
@@ -104,57 +125,96 @@ const ModelRecommendationsPanel = ({
               <Sparkles size={17} color="#1769C2" /> {currentModelId} — Recommended KPI Widgets
             </h3>
             <p className="demo-subtitle">
-              Calculated strictly from {analysis.lineage?.actual_count ?? 20} actual records ({analysis.lineage?.data_origin}). Accepted: {acceptedKpis.size}/{kpis.length}.
+              Calculated strictly from {analysis.lineage?.actual_count ?? 20} actual records ({analysis.lineage?.data_origin}).
+              {' '}Source: <strong>{analysis.kpi_provider ? `${analysis.kpi_provider}${analysis.kpi_model ? ` (${analysis.kpi_model})` : ''}` : (analysis.generation_source || 'metadata_fallback')}</strong>.
+              {' '}Recommended: <strong>{kpis.length}</strong> · Accepted: {acceptedKpis.size}/{kpis.length}.
             </p>
+            {kpis.length < 5 && (analysis.kpi_validation || analysis.recommendation_count_status) && (
+              <div
+                data-testid="kpi-shortfall-diagnostic"
+                style={{
+                  marginTop: '6px',
+                  padding: '5px 8px',
+                  background: '#FEF9EC',
+                  border: '1px solid #F3D999',
+                  borderRadius: '5px',
+                  fontSize: '0.7rem',
+                  color: '#7A5410',
+                }}
+              >
+                Status: <strong>{analysis.recommendation_count_status || 'partial'}</strong>
+                {analysis.kpi_validation && (
+                  <>
+                    {' '}· Raw: {analysis.kpi_validation.pipeline_diagnostics?.raw_gemini_count ?? analysis.kpi_validation.total_candidates ?? 0}
+                    {' '}· Rejected: {analysis.kpi_validation.rejected_count ?? 0}
+                    {analysis.kpi_validation.pipeline_diagnostics?.continuation_stop_reason && (
+                      <> · Stop: {analysis.kpi_validation.pipeline_diagnostics.continuation_stop_reason}</>
+                    )}
+                    {analysis.kpi_validation.rejected_reasons?.length > 0 && (
+                      <> · Sample reason: {analysis.kpi_validation.rejected_reasons[0]}</>
+                    )}
+                  </>
+                )}
+              </div>
+            )}
           </div>
           <button type="button" className="btn-toggle" onClick={() => onOpenCustomKpi(currentModelId)}>
-            <Plus size={14} /> + Create Custom KPI
+            <Plus size={14} /> Create Custom KPI
           </button>
         </div>
 
-        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(330px, 1fr))', gap: '10px' }}>
+        <div className="sac-rec-grid">
           {kpis.map((item, idx) => {
             const k = item.kpi;
             const isSel = acceptedKpis.has(k.kpi_id);
+            const unitOrCurr = k.unit || k.currency_field || '';
             return (
               <div
                 key={k.kpi_id}
-                style={{
-                  border: `1px solid ${isSel ? '#1769C2' : '#D8E5F1'}`,
-                  borderLeft: `4px solid ${isSel ? '#1769C2' : '#94A3B8'}`,
-                  background: isSel ? '#F4F8FD' : '#FFFFFF',
-                  borderRadius: '4px',
-                  padding: '10px 12px',
-                  display: 'flex',
-                  flexDirection: 'column',
-                  gap: '6px',
-                }}
+                className={`sac-rec-card ${isSel ? 'is-selected' : ''}`}
               >
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '8px' }}>
-                  <button
-                    type="button"
-                    onClick={() => onToggleKpi(currentModelId, k.kpi_id)}
-                    style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', border: 'none', background: 'transparent', padding: 0, cursor: 'pointer', fontWeight: 700, color: '#163A5F', fontSize: '0.86rem', textAlign: 'left' }}
-                  >
-                    {isSel ? <CheckSquare size={15} color="#1769C2" /> : <Square size={15} color="#94A3B8" />}
-                    <span>{k.kpi_name}</span>
-                  </button>
-                  <span style={{ fontSize: '0.7rem', fontWeight: 700, padding: '2px 7px', borderRadius: '999px', background: '#EAF3FA', color: '#1769C2', flexShrink: 0 }}>
-                    {item.score}/100
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '7px' }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '8px' }}>
+                    <button
+                      type="button"
+                      onClick={() => onToggleKpi(currentModelId, k.kpi_id)}
+                      style={{ display: 'inline-flex', alignItems: 'center', gap: '7px', border: 'none', background: 'transparent', padding: 0, cursor: 'pointer', fontWeight: 700, color: '#12345A', fontSize: '0.86rem', textAlign: 'left', lineHeight: 1.25 }}
+                    >
+                      {isSel ? <CheckSquare size={15} color="#1769B0" style={{ flexShrink: 0 }} /> : <Square size={15} color="#94A3B8" style={{ flexShrink: 0 }} />}
+                      <span>{k.kpi_name}</span>
+                    </button>
+                    <span className="sac-rec-score-badge">
+                      {Math.round(item.score)}/100
+                    </span>
+                  </div>
+
+                  <div className="sac-rec-tech-meta">
+                    {k.formula ? k.formula : k.source_measure}
+                  </div>
+
+                  <div style={{ fontSize: '0.76rem', color: '#334155', lineHeight: 1.45 }}>
+                    {k.business_explanation}
+                  </div>
+
+                  <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap', fontSize: '0.69rem' }}>
+                    {k.business_category && <span className="dim-chip">{k.business_category}</span>}
+                    <span className="dim-chip">Agg: <strong>{k.aggregation}</strong></span>
+                    {unitOrCurr && <span className="dim-chip">Unit: <strong>{unitOrCurr}</strong></span>}
+                    <span className="dim-chip">Actual: <strong>{item.actual_value !== null && item.actual_value !== undefined ? Number(item.actual_value).toLocaleString(undefined, { maximumFractionDigits: 2 }) : 'N/A'}</strong></span>
+                  </div>
+                </div>
+
+                <div className="sac-rec-footer">
+                  <span style={{ fontSize: '0.69rem', color: '#64748B', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={k.reason_for_selection}>
+                    {k.reason_for_selection || k.source_measure}
                   </span>
-                </div>
-                <div style={{ fontSize: '0.75rem', color: '#475569' }}>{k.business_explanation}</div>
-                <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap', fontSize: '0.69rem' }}>
-                  <span className="code-pill">{k.source_measure} ({k.aggregation})</span>
-                  {k.formula && <span className="code-pill">{k.formula}</span>}
-                  <span className="dim-chip">Actual: <strong>{item.actual_value !== null && item.actual_value !== undefined ? Number(item.actual_value).toLocaleString(undefined, { maximumFractionDigits: 2 }) : 'N/A'}</strong></span>
-                </div>
-                <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '4px' }}>
-                  <button type="button" className="sac-topn-btn" onClick={() => onEditKpi(currentModelId, item)}>
-                    <Pencil size={11} /> Edit / Replace Measure
-                  </button>
-                  <button type="button" className="sac-topn-btn" onClick={() => onMoveKpi(currentModelId, idx, -1)} disabled={idx === 0}><ArrowUp size={11} /></button>
-                  <button type="button" className="sac-topn-btn" onClick={() => onMoveKpi(currentModelId, idx, 1)} disabled={idx === kpis.length - 1}><ArrowDown size={11} /></button>
+                  <div className="sac-rec-filter-actions">
+                    <button type="button" className="sac-rec-icon-btn" onClick={() => onEditKpi(currentModelId, item)}>
+                      <Pencil size={11} /> Edit
+                    </button>
+                    <button type="button" className="sac-rec-icon-btn" onClick={() => onMoveKpi(currentModelId, idx, -1)} disabled={idx === 0} aria-label="Move KPI up"><ArrowUp size={11} /></button>
+                    <button type="button" className="sac-rec-icon-btn" onClick={() => onMoveKpi(currentModelId, idx, 1)} disabled={idx === kpis.length - 1} aria-label="Move KPI down"><ArrowDown size={11} /></button>
+                  </div>
                 </div>
               </div>
             );
@@ -174,79 +234,246 @@ const ModelRecommendationsPanel = ({
             </p>
           </div>
           <button type="button" className="btn-toggle" onClick={() => onOpenCustomChart(currentModelId)}>
-            <Plus size={14} /> + Create Custom Chart
+            <Plus size={14} /> Create Custom Chart
           </button>
         </div>
 
-        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(330px, 1fr))', gap: '10px' }}>
-          {charts.map((ch, idx) => {
+        {(() => {
+          const {
+            primaryCharts: recPrimaryCharts,
+            supportingCharts: recSupportingCharts,
+            diagnostics: chartDiag,
+          } = groupAnalyticalChartsByStoryLayer(charts, {
+            getChartType: (ch) => ch?.chart_type || '',
+            getStoryLayer: (ch) => ch?.story_layer || null,
+          });
+          const renderRecChartCard = (ch) => {
+            const idx = charts.findIndex((c) => c.chart_id === ch.chart_id);
             const isSel = acceptedCharts.has(ch.chart_id);
+            const chartTypeLabel = SAC_CHART_OPTIONS.find((o) => o.id === ch.chart_type)?.label || ch.sac_display_name || ch.chart_type;
             return (
               <div
                 key={ch.chart_id}
-                style={{
-                  border: `1px solid ${isSel ? '#1769C2' : '#D8E5F1'}`,
-                  borderLeft: `4px solid ${isSel ? '#0878D1' : '#94A3B8'}`,
-                  background: isSel ? '#F4F8FD' : '#FFFFFF',
-                  borderRadius: '4px',
-                  padding: '10px 12px',
-                  display: 'flex',
-                  flexDirection: 'column',
-                  gap: '7px',
-                }}
+                className={`sac-rec-card ${isSel ? 'is-selected' : ''}`}
+                style={{ width: '100%', height: '100%' }}
               >
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '8px' }}>
-                  <button
-                    type="button"
-                    onClick={() => onToggleChart(currentModelId, ch.chart_id)}
-                    style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', border: 'none', background: 'transparent', padding: 0, cursor: 'pointer', fontWeight: 700, color: '#1769C2', fontSize: '0.84rem', textAlign: 'left' }}
-                  >
-                    {isSel ? <CheckSquare size={15} color="#1769C2" /> : <Square size={15} color="#94A3B8" />}
-                    <span>{ch.title}</span>
-                  </button>
-                  <span style={{ fontSize: '0.7rem', fontWeight: 700, padding: '2px 7px', borderRadius: '999px', background: '#DCFCE7', color: '#13865C', flexShrink: 0 }}>
-                    {ch.suitability_score}/100
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '7px' }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '8px' }}>
+                    <button
+                      type="button"
+                      onClick={() => onToggleChart(currentModelId, ch.chart_id)}
+                      style={{ display: 'inline-flex', alignItems: 'center', gap: '7px', border: 'none', background: 'transparent', padding: 0, cursor: 'pointer', fontWeight: 700, color: '#12345A', fontSize: '0.86rem', textAlign: 'left', lineHeight: 1.25 }}
+                    >
+                      {isSel ? <CheckSquare size={15} color="#1769B0" style={{ flexShrink: 0 }} /> : <Square size={15} color="#94A3B8" style={{ flexShrink: 0 }} />}
+                      <span>{ch.title}</span>
+                    </button>
+                    <span className="sac-rec-score-badge">
+                      {Math.round(ch.suitability_score)}/100
+                    </span>
+                  </div>
+
+                  <div className="sac-rec-tech-meta">
+                    X: {ch.dimensions?.join(', ') || '—'} · Y: {ch.measure}{ch.secondary_measure ? ` + ${ch.secondary_measure}` : ''}
+                  </div>
+
+                  <div style={{ fontSize: '0.76rem', color: '#334155', lineHeight: 1.45 }}>
+                    {ch.business_purpose}
+                  </div>
+
+                  <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap', fontSize: '0.69rem' }}>
+                    <span className="dim-chip">{chartTypeLabel}</span>
+                    <span className="dim-chip">Agg: <strong>{ch.aggregation || 'SUM'}</strong></span>
+                    <span className="dim-chip">{ch.story_layer === 'primary' ? 'Primary' : 'Supporting'}</span>
+                  </div>
+
+                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: '6px' }}>
+                    <select
+                      className="sac-rec-select"
+                      value={ch.chart_type}
+                      onChange={(e) => onUpdateChart(currentModelId, ch.chart_id, { chart_type: e.target.value })}
+                      title="Change SAC Chart Type"
+                    >
+                      {SAC_CHART_OPTIONS.map((o) => <option key={o.id} value={o.id}>{o.label}</option>)}
+                    </select>
+                    <select
+                      className="sac-rec-select"
+                      value={ch.measure}
+                      onChange={(e) => onUpdateChart(currentModelId, ch.chart_id, { measure: e.target.value })}
+                      title="Replace Measure"
+                    >
+                      {measures.map((m) => <option key={m.technical_name} value={m.technical_name}>{m.label}</option>)}
+                    </select>
+                    <select
+                      className="sac-rec-select"
+                      value={ch.dimensions?.[0] || ''}
+                      onChange={(e) => onUpdateChart(currentModelId, ch.chart_id, { dimensions: e.target.value ? [e.target.value] : [] })}
+                      title="Replace Primary Dimension"
+                    >
+                      {dims.map((d) => <option key={d.technical_name} value={d.technical_name}>{d.label}</option>)}
+                    </select>
+                  </div>
+                </div>
+
+                <div className="sac-rec-footer">
+                  <span style={{ fontSize: '0.69rem', color: '#64748B', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={ch.analytical_question || ch.business_purpose}>
+                    {ch.analytical_question || ch.sac_display_name}
                   </span>
+                  <div className="sac-rec-filter-actions">
+                    <button type="button" className="sac-rec-icon-btn" onClick={() => onMoveChart(currentModelId, idx, -1)} disabled={idx === 0} aria-label="Move chart up"><ArrowUp size={11} /></button>
+                    <button type="button" className="sac-rec-icon-btn" onClick={() => onMoveChart(currentModelId, idx, 1)} disabled={idx === charts.length - 1} aria-label="Move chart down"><ArrowDown size={11} /></button>
+                    <button type="button" className="sac-rec-icon-btn danger" onClick={() => onRemoveChart(currentModelId, ch.chart_id)} aria-label={`Delete ${ch.title}`}><Trash2 size={11} /></button>
+                  </div>
+                </div>
+              </div>
+            );
+          };
+
+          return (
+            <div className="sac-analytical-chart-rows">
+              {!chartDiag.isComplete && chartDiag.message && (
+                <div
+                  data-testid="rec-chart-contract-diagnostic"
+                  style={{
+                    padding: '6px 10px',
+                    background: '#FEF9EC',
+                    border: '1px solid #F3D999',
+                    borderRadius: '6px',
+                    fontSize: '0.72rem',
+                    color: '#7A5410',
+                  }}
+                >
+                  {chartDiag.message}
+                  {analysis.chart_diagnostics?.message && ` ${analysis.chart_diagnostics.message}`}
+                </div>
+              )}
+              {recPrimaryCharts.length > 0 && (
+                <div
+                  className={`sac-primary-chart-row${recPrimaryCharts.length === 1 ? ' single-chart' : ''}`}
+                  data-testid="rec-primary-chart-row"
+                >
+                  {recPrimaryCharts.map((ch) => (
+                    <div key={ch.chart_id} className="sac-dashboard-chart-cell">
+                      {renderRecChartCard(ch)}
+                    </div>
+                  ))}
+                </div>
+              )}
+              {recSupportingCharts.length > 0 && (
+                <div
+                  className="sac-supporting-chart-row"
+                  data-testid="rec-supporting-chart-row"
+                >
+                  {recSupportingCharts.map((ch) => (
+                    <div key={ch.chart_id} className="sac-dashboard-chart-cell">
+                      {renderRecChartCard(ch)}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          );
+        })()}
+      </div>
+
+      {/* Category 3: Recommended Input Filters */}
+      <div className="demo-card">
+        <div className="demo-card-header">
+          <div>
+            <h3>
+              <Filter size={17} color="#1769C2" /> {currentModelId} — Recommended Input Filters
+            </h3>
+            <p className="demo-subtitle">
+              Analyzed {analysis.filter_validation?.total_dimensions_analyzed ?? dims.length} CDS dimensions ({analysis.filter_generation_source || 'metadata_fallback'}). Accepted: {acceptedFilters.size}/{filters.length}.
+            </p>
+          </div>
+          {lastRemovedFilter && lastRemovedFilter.modelId === currentModelId && onUndoRemoveFilter && (
+            <button
+              type="button"
+              className="sac-topn-btn"
+              onClick={() => {
+                onUndoRemoveFilter(currentModelId, lastRemovedFilter.filter);
+                setLastRemovedFilter(null);
+              }}
+            >
+              Undo Remove ({lastRemovedFilter.filter.displayLabel})
+            </button>
+          )}
+        </div>
+
+        {analysis.filter_status === 'error' && (
+          <div className="error-banner" style={{ marginBottom: '10px' }}>
+            <span>Filter recommendation failed: {analysis.filter_error || 'Unknown error'}. KPI and chart recommendations are unaffected.</span>
+          </div>
+        )}
+
+        <div className="sac-rec-filter-grid">
+          {filters.map((flt) => {
+            const isSel = acceptedFilters.has(flt.filter_id);
+            const ctrlLabel = FILTER_CONTROL_OPTIONS.find((c) => c.id === flt.controlType)?.label || flt.controlType;
+            return (
+              <div
+                key={flt.filter_id}
+                className={`sac-rec-filter-card ${isSel ? 'is-selected' : ''}`}
+              >
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '7px' }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '8px' }}>
+                    <button
+                      type="button"
+                      onClick={() => onToggleFilter && onToggleFilter(currentModelId, flt.filter_id)}
+                      style={{ display: 'inline-flex', alignItems: 'center', gap: '7px', border: 'none', background: 'transparent', padding: 0, cursor: 'pointer', fontWeight: 700, color: '#12345A', fontSize: '0.86rem', textAlign: 'left', lineHeight: 1.25 }}
+                    >
+                      {isSel ? <CheckSquare size={15} color="#1769B0" style={{ flexShrink: 0 }} /> : <Square size={15} color="#94A3B8" style={{ flexShrink: 0 }} />}
+                      <span>{flt.displayLabel}</span>
+                    </button>
+                    <span style={{ fontSize: '0.68rem', fontWeight: 700, padding: '2px 8px', borderRadius: '999px', background: '#EAF3FC', color: '#1769B0', border: '1px solid #C8DDF0', flexShrink: 0 }}>
+                      {flt.score}/100
+                    </span>
+                  </div>
+
+                  <div style={{ fontSize: '0.7rem', color: '#64748B', fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace' }}>
+                    {flt.technicalFieldName}{flt.derivedGranularity ? ` (${flt.derivedGranularity})` : ''}
+                  </div>
+
+                  <div style={{ fontSize: '0.76rem', color: '#334155', lineHeight: 1.45 }}>
+                    {flt.description}
+                  </div>
+
+                  <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap', fontSize: '0.69rem' }}>
+                    <span className="dim-chip">{ctrlLabel}</span>
+                    <span className="dim-chip">Mode: <strong>{flt.selectionMode}</strong></span>
+                    {flt.cardinality !== null && flt.cardinality !== undefined && (
+                      <span className="dim-chip">Distinct: <strong>{flt.cardinality}</strong></span>
+                    )}
+                  </div>
                 </div>
 
-                <div style={{ fontSize: '0.74rem', color: '#475569' }}>{ch.business_purpose}</div>
-
-                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: '6px', fontSize: '0.72rem' }}>
-                  <select
-                    className="demo-search"
-                    style={{ padding: '3px 6px', fontSize: '0.71rem' }}
-                    value={ch.chart_type}
-                    onChange={(e) => onUpdateChart(currentModelId, ch.chart_id, { chart_type: e.target.value })}
-                    title="Change SAC Chart Type"
-                  >
-                    {SAC_CHART_OPTIONS.map((o) => <option key={o.id} value={o.id}>{o.label}</option>)}
-                  </select>
-                  <select
-                    className="demo-search"
-                    style={{ padding: '3px 6px', fontSize: '0.71rem' }}
-                    value={ch.measure}
-                    onChange={(e) => onUpdateChart(currentModelId, ch.chart_id, { measure: e.target.value })}
-                    title="Replace Measure"
-                  >
-                    {measures.map((m) => <option key={m.technical_name} value={m.technical_name}>{m.label}</option>)}
-                  </select>
-                  <select
-                    className="demo-search"
-                    style={{ padding: '3px 6px', fontSize: '0.71rem' }}
-                    value={ch.dimensions?.[0] || ''}
-                    onChange={(e) => onUpdateChart(currentModelId, ch.chart_id, { dimensions: e.target.value ? [e.target.value] : [] })}
-                    title="Replace Primary Dimension"
-                  >
-                    {dims.map((d) => <option key={d.technical_name} value={d.technical_name}>{d.label}</option>)}
-                  </select>
-                </div>
-
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: '0.68rem', color: '#657C93' }}>
-                  <span>Source: <code>{ch.source_model_id}</code> · {ch.sac_display_name}</span>
-                  <div style={{ display: 'flex', gap: '4px' }}>
-                    <button type="button" className="sac-topn-btn" onClick={() => onMoveChart(currentModelId, idx, -1)} disabled={idx === 0}><ArrowUp size={11} /></button>
-                    <button type="button" className="sac-topn-btn" onClick={() => onMoveChart(currentModelId, idx, 1)} disabled={idx === charts.length - 1}><ArrowDown size={11} /></button>
-                    <button type="button" className="sac-topn-btn" onClick={() => onRemoveChart(currentModelId, ch.chart_id)}><Trash2 size={11} color="#D04452" /></button>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', paddingTop: '8px', borderTop: '1px solid #EEF3F8' }}>
+                  <span style={{ fontSize: '0.69rem', color: '#64748B', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={flt.rationale}>
+                    {flt.rationale}
+                  </span>
+                  <div className="sac-rec-filter-actions">
+                    <button
+                      type="button"
+                      className="sac-rec-icon-btn"
+                      onClick={() => setEditingFilter({ modelId: currentModelId, draft: { ...flt } })}
+                      aria-label={`Edit ${flt.displayLabel}`}
+                    >
+                      <Pencil size={11} /> Edit
+                    </button>
+                    {onRemoveFilter && (
+                      <button
+                        type="button"
+                        className="sac-rec-icon-btn danger"
+                        title={`Delete ${flt.displayLabel}`}
+                        aria-label={`Delete ${flt.displayLabel}`}
+                        onClick={() => {
+                          setLastRemovedFilter({ modelId: currentModelId, filter: flt });
+                          onRemoveFilter(currentModelId, flt.filter_id);
+                        }}
+                      >
+                        <Trash2 size={11} />
+                      </button>
+                    )}
                   </div>
                 </div>
               </div>
@@ -254,6 +481,117 @@ const ModelRecommendationsPanel = ({
           })}
         </div>
       </div>
+
+      {editingFilter && (
+        <div
+          onClick={() => setEditingFilter(null)}
+          style={{
+            position: 'fixed',
+            inset: 0,
+            background: 'rgba(15, 23, 42, 0.5)',
+            zIndex: 1200,
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            padding: '16px',
+          }}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            style={{
+              width: '92vw',
+              maxWidth: '460px',
+              background: '#FFFFFF',
+              borderRadius: '10px',
+              boxShadow: '0 20px 44px rgba(15, 23, 42, 0.25)',
+              border: '1px solid #DCE7F3',
+              overflow: 'hidden',
+            }}
+          >
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '12px 16px', borderBottom: '1px solid #E2ECF5', background: '#F8FBFF' }}>
+              <h3 style={{ margin: 0, fontSize: '0.96rem', color: '#163A5F' }}>Customize Input Filter</h3>
+              <button type="button" onClick={() => setEditingFilter(null)} style={{ background: 'none', border: 'none', cursor: 'pointer', color: '#64748B' }}>
+                <X size={16} />
+              </button>
+            </div>
+            <div style={{ padding: '14px 16px', display: 'flex', flexDirection: 'column', gap: '10px' }}>
+              <div>
+                <label style={{ display: 'block', fontSize: '0.74rem', fontWeight: 600, color: '#475569', marginBottom: '4px' }}>Display Title</label>
+                <input
+                  type="text"
+                  className="demo-search"
+                  style={{ width: '100%' }}
+                  value={editingFilter.draft.displayLabel}
+                  onChange={(e) => setEditingFilter((p) => ({ ...p, draft: { ...p.draft, displayLabel: e.target.value } }))}
+                />
+              </div>
+              <div>
+                <label style={{ display: 'block', fontSize: '0.74rem', fontWeight: 600, color: '#475569', marginBottom: '4px' }}>Description</label>
+                <input
+                  type="text"
+                  className="demo-search"
+                  style={{ width: '100%' }}
+                  value={editingFilter.draft.description}
+                  onChange={(e) => setEditingFilter((p) => ({ ...p, draft: { ...p.draft, description: e.target.value } }))}
+                />
+              </div>
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px' }}>
+                <div>
+                  <label style={{ display: 'block', fontSize: '0.74rem', fontWeight: 600, color: '#475569', marginBottom: '4px' }}>Control Type</label>
+                  <select
+                    className="demo-search"
+                    style={{ width: '100%' }}
+                    value={editingFilter.draft.controlType}
+                    onChange={(e) => setEditingFilter((p) => ({ ...p, draft: { ...p.draft, controlType: e.target.value, filterType: e.target.value } }))}
+                  >
+                    {FILTER_CONTROL_OPTIONS.map((c) => (
+                      <option key={c.id} value={c.id}>{c.label}</option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label style={{ display: 'block', fontSize: '0.74rem', fontWeight: 600, color: '#475569', marginBottom: '4px' }}>Selection Mode</label>
+                  <select
+                    className="demo-search"
+                    style={{ width: '100%' }}
+                    value={editingFilter.draft.selectionMode}
+                    onChange={(e) => setEditingFilter((p) => ({ ...p, draft: { ...p.draft, selectionMode: e.target.value } }))}
+                  >
+                    <option value="single">Single</option>
+                    <option value="multi">Multi-Select</option>
+                    <option value="range">Range</option>
+                  </select>
+                </div>
+              </div>
+              <div style={{ fontSize: '0.71rem', color: '#64748B' }}>
+                Mapped CDS Field (locked): <code>{editingFilter.draft.technicalFieldName}</code>
+              </div>
+            </div>
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '8px', padding: '10px 16px', borderTop: '1px solid #E2ECF5', background: '#F8FAFC' }}>
+              <button type="button" className="sac-topn-btn" onClick={() => setEditingFilter(null)}>Cancel</button>
+              <button
+                type="button"
+                className="btn-generate"
+                style={{ padding: '6px 14px', fontSize: '0.8rem' }}
+                onClick={() => {
+                  if (onUpdateFilter) {
+                    onUpdateFilter(editingFilter.modelId, editingFilter.draft.filter_id, {
+                      displayLabel: editingFilter.draft.displayLabel,
+                      description: editingFilter.draft.description,
+                      controlType: editingFilter.draft.controlType,
+                      filterType: editingFilter.draft.controlType,
+                      selectionMode: editingFilter.draft.selectionMode,
+                    });
+                  }
+                  setEditingFilter(null);
+                }}
+              >
+                Save Filter
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

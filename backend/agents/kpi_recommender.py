@@ -18,8 +18,17 @@ from pydantic import BaseModel, Field
 from rich.console import Console
 
 import config
+from agents.business_naming import build_business_kpi_title, contains_technical_token
+from agents.calculated_measures import (
+    FormulaEngine,
+    derive_calculated_measures,
+    is_currency_field_metadata,
+    is_percentage_field_metadata,
+    safe_eval_ast,
+)
 from agents.classifier import Additivity, ClassifiedField, ClassifiedModel, DimensionCategory
-from clients.llm_client import generate_recommendation
+from agents.kpi_formula_resolver import KPIFormulaResolution, resolve_kpi_formula
+from clients.llm_client import AIExecutionTraceEntry, generate_recommendation_with_meta
 from utils.sac_visualization_registry import (
     REGISTRY_VERSION as SAC_REGISTRY_VERSION,
     get_allowed_chart_ids,
@@ -28,6 +37,10 @@ from utils.sac_visualization_registry import (
 
 console = Console()
 
+GLOBAL_KPI_MIN = 5
+GLOBAL_KPI_TARGET = 6
+MAX_KPI_CONTINUATION_CALLS = 2
+
 SUPPORTED_CHARTS = set(get_allowed_chart_ids())
 
 FORMULA_KEYWORDS = {
@@ -35,6 +48,20 @@ FORMULA_KEYWORDS = {
     "NULLIF", "COALESCE", "IF", "CASE", "WHEN", "THEN", "ELSE", "END",
     "DIV", "MOD", "AND", "OR", "NOT", "CAST", "AS", "DECIMAL", "FLOAT",
 }
+
+
+class KpiIntelligenceDecision(BaseModel):
+    """LLM-inferred business intelligence decision for a KPI's direction, comparison, and presentation."""
+    business_direction: str = "unclassified"  # higher_is_better | lower_is_better | neutral | unclassified
+    comparison_meaningful: bool = True
+    comparison_metric: Optional[str] = "Previous Year"
+    trend_representation: str = "arrow_with_pct"  # arrow_with_pct | sparkline_with_pct | delta_only | none
+    semantic_color_rule: Dict[str, str] = Field(
+        default_factory=lambda: {"increase": "#718096", "decrease": "#718096", "neutral": "#718096"}
+    )
+    recommended_formatting: Dict[str, Any] = Field(default_factory=dict)
+    business_interpretation: str = ""
+    reasoning: str = ""
 
 
 class KpiRecommendation(BaseModel):
@@ -57,6 +84,11 @@ class KpiRecommendation(BaseModel):
     additivity_warning: Optional[str] = None
     validation_status: str = "valid"             # valid, repaired, rejected
     validation_notes: List[str] = Field(default_factory=list)
+    business_category: Optional[str] = None
+    analytical_purpose: Optional[str] = None
+    llm_score: Optional[float] = None
+    intelligence_decision: Optional[KpiIntelligenceDecision] = None
+    formula_resolution: Optional[KPIFormulaResolution] = None
     sac_compatible: bool = True
     sac_registry_version: str = SAC_REGISTRY_VERSION
 
@@ -76,21 +108,28 @@ class KpiValidationReport(BaseModel):
     repaired_count: int = 0
     rejected_count: int = 0
     rejected_reasons: List[str] = Field(default_factory=list)
+    pipeline_diagnostics: Dict[str, Any] = Field(default_factory=dict)
 
 
 class KpiRecommendationResponse(BaseModel):
     model_id: str
-    generation_source: str                       # "gemini" or "metadata_fallback"
+    generation_source: str                       # actual provider (e.g. "gemini", "groq") or "metadata_fallback"
+    provider: Optional[str] = None
+    model: Optional[str] = None
+    business_context: Optional[str] = None
+    count_rationale: Optional[str] = None
+    recommendation_count_status: str = "target_met"  # target_met | insufficient_candidates | exhausted_partial
     llm_status_message: str
     kpis: List[KpiRecommendation] = Field(default_factory=list)
     validation: KpiValidationReport
     llm_isolation: LlmIsolationAudit
+    execution_trace: Optional[AIExecutionTraceEntry] = None
 
 
 def _format_hint_for_measure(m: ClassifiedField, is_pct_formula: bool = False) -> str:
-    if is_pct_formula or (m.unit or "").upper() in ("%", "PCT", "PERCENT"):
+    if is_pct_formula or is_percentage_field_metadata(m):
         return "percent"
-    if m.semantic_type == "currency":
+    if m.semantic_type == "currency" or is_currency_field_metadata(m):
         return "currency"
     if m.semantic_type == "duration":
         return "duration"
@@ -167,6 +206,16 @@ def _pick_default_dimensions(
     return selected[:limit]
 
 
+def _sanitize_annotations(anns: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    if not anns:
+        return {}
+    allowed_prefixes = ("analytics", "aggregation", "measures", "semantics", "common", "objectmodel", "sap:")
+    return {
+        k: v for k, v in anns.items()
+        if any(str(k).lower().startswith(p) for p in allowed_prefixes)
+    }
+
+
 def _build_metadata_only_payload(model: ClassifiedModel) -> Dict[str, Any]:
     """
     Construct a strictly metadata-only dictionary for the LLM prompt.
@@ -183,6 +232,7 @@ def _build_metadata_only_payload(model: ClassifiedModel) -> Dict[str, Any]:
                 "label": m.label,
                 "description": m.description,
                 "data_type": m.data_type,
+                "is_key": m.is_key,
                 "aggregation": m.aggregation,
                 "additivity": m.additivity.value if m.additivity else "undetermined",
                 "semantic_type": m.semantic_type,
@@ -191,6 +241,7 @@ def _build_metadata_only_payload(model: ClassifiedModel) -> Dict[str, Any]:
                 "unit_field": m.unit_field,
                 "kpi_suitable": m.kpi_suitable,
                 "kpi_caveats": m.kpi_caveats,
+                "annotations": _sanitize_annotations(m.annotations),
             }
             for m in model.measures
             if not m.is_hidden
@@ -205,8 +256,9 @@ def _build_metadata_only_payload(model: ClassifiedModel) -> Dict[str, Any]:
                 "dimension_category": d.dimension_category.value if d.dimension_category else "other",
                 "is_key": d.is_key,
                 "source_relationship": d.source_relationship,
+                "annotations": _sanitize_annotations(d.annotations),
             }
-            for d in model.dimensions
+            for d in [*model.time_dimensions, *model.dimensions]
             if not d.is_hidden
         ],
         "relationships": [
@@ -308,6 +360,23 @@ def _validate_kpi_candidate(
             is_derived = True
             if "* 100" in formula or "*100" in formula or "%" in formula:
                 is_pct_formula = True
+            # AST syntax check (never eval)
+            try:
+                norm = FormulaEngine.AGG_PATTERN.sub(lambda m: m.group(2), formula)
+                safe_eval_ast(norm, {tok: 100.0 for tok in identifiers})
+            except Exception as exc:
+                return None, f"Candidate '{kpi_name}': invalid formula syntax '{formula}' ({exc})."
+            # Currency & unit compatibility validation via FormulaEngine
+            compat = FormulaEngine.validate_measure_compatibility(formula, model)
+            if compat["validationStatus"] == "invalid":
+                return None, (
+                    f"Candidate '{kpi_name}': formula '{formula}' failed compatibility validation: "
+                    + "; ".join(compat["validationErrors"])
+                )
+            if compat["validationWarnings"]:
+                notes.extend(compat["validationWarnings"])
+                if status == "valid":
+                    status = "repaired"
         else:
             # Simple single-field aggregation string -> treat as direct KPI
             formula = None
@@ -359,6 +428,16 @@ def _validate_kpi_candidate(
     if agg not in {"SUM", "AVG", "MIN", "MAX", "LAST", "FIRST", "COUNT", "COUNT_DISTINCT", "FORMULA"}:
         agg = measure_obj.aggregation or ("FORMULA" if is_derived else "SUM")
 
+    if not is_derived and agg == "SUM" and (measure_obj.additivity == Additivity.NON_ADDITIVE or measure_obj.semantic_type == "ratio" or (measure_obj.unit or "").strip() == "%"):
+        return None, f"Candidate '{kpi_name}': percentage/ratio or non-additive measure '{resolved_primary}' cannot use SUM aggregation."
+
+    if formula and "/" not in formula and "SUM(" in formula.upper() and (
+        measure_obj.additivity == Additivity.NON_ADDITIVE
+        or measure_obj.semantic_type == "ratio"
+        or (measure_obj.unit or "").strip() == "%"
+    ):
+        return None, f"Candidate '{kpi_name}': percentage/ratio measure '{resolved_primary}' requires numerator/denominator formula, not SUM()."
+
     additivity = (
         Additivity.NON_ADDITIVE.value
         if (is_derived and ("/" in (formula or "") or is_pct_formula))
@@ -380,15 +459,72 @@ def _validate_kpi_candidate(
     reason = str(raw.get("reason_for_selection") or measure_obj.kpi_suitability_reason or "High-value KPI-suitable measure identified from metadata.").strip()
 
     slug = re.sub(r"[^a-z0-9]+", "_", kpi_name.lower()).strip("_") or f"kpi_{idx + 1}"
+    raw_id = str(raw.get("kpi_id") or "").strip()
+    kpi_id = raw_id if raw_id.startswith("kpi_") else f"kpi_{slug}"
+    biz_cat = str(raw.get("business_category") or "").strip() or None
+    ana_purpose = str(raw.get("analytical_purpose") or "").strip() or None
+    raw_score = raw.get("recommendation_score")
+    llm_score: Optional[float] = None
+    if raw_score is not None:
+        try:
+            llm_score = max(0.0, min(100.0, float(raw_score)))
+        except (TypeError, ValueError):
+            llm_score = None
 
+    raw_dir = str(raw.get("business_direction") or "").strip().lower()
+    if raw_dir not in ("higher_is_better", "lower_is_better", "neutral", "unclassified"):
+        raw_dir = "unclassified"
+    default_colors = (
+        {"increase": "#13865C", "decrease": "#D04452", "neutral": "#718096"}
+        if raw_dir == "higher_is_better"
+        else (
+            {"increase": "#D04452", "decrease": "#13865C", "neutral": "#718096"}
+            if raw_dir == "lower_is_better"
+            else {"increase": "#718096", "decrease": "#718096", "neutral": "#718096"}
+        )
+    )
+    raw_colors = raw.get("semantic_color_rule")
+    color_rule = raw_colors if isinstance(raw_colors, dict) and raw_colors.get("increase") else default_colors
+    intel_dec = KpiIntelligenceDecision(
+        business_direction=raw_dir,
+        comparison_meaningful=bool(raw.get("comparison_meaningful", False)),
+        comparison_metric=str(raw.get("comparison_metric")).strip() if raw.get("comparison_metric") else None,
+        trend_representation=str(raw.get("trend_representation") or "arrow_with_pct").strip(),
+        semantic_color_rule=color_rule,
+        recommended_formatting=raw.get("recommended_formatting") if isinstance(raw.get("recommended_formatting"), dict) else {"numberFormat": format_hint},
+        business_interpretation=str(raw.get("business_interpretation") or "").strip(),
+        reasoning=str(raw.get("reasoning") or reason).strip(),
+    )
+
+    raw_weight = str(raw.get("weight_field") or "").strip() or None
+    formula_res = resolve_kpi_formula(
+        kpi_name=kpi_name,
+        source_measure=resolved_primary,
+        model=model,
+        aggregation=agg,
+        formula=formula,
+        weight_field=raw_weight,
+        unit=unit,
+        format_hint=format_hint,
+    )
+    resolved_formula = (
+        formula_res.formula
+        if (
+            not formula
+            and formula_res.verification_status in ("verified", "warning")
+            and formula_res.formula
+            and ((formula_res.numerator_field and formula_res.denominator_field) or formula_res.weight_field)
+        )
+        else formula
+    )
     return KpiRecommendation(
-        kpi_id=f"kpi_{slug}",
+        kpi_id=kpi_id,
         kpi_name=kpi_name,
         source_measure=resolved_primary,
         source_measures=resolved_sources,
         business_explanation=explanation,
-        formula=formula,
-        is_derived=is_derived,
+        formula=resolved_formula,
+        is_derived=is_derived or bool(formula_res.numerator_field and formula_res.denominator_field),
         aggregation=agg,
         additivity=additivity,
         unit=unit,
@@ -401,6 +537,11 @@ def _validate_kpi_candidate(
         additivity_warning=additivity_warning,
         validation_status=status,
         validation_notes=notes,
+        business_category=biz_cat,
+        analytical_purpose=ana_purpose,
+        llm_score=llm_score,
+        intelligence_decision=intel_dec,
+        formula_resolution=formula_res,
         sac_compatible=True,
         sac_registry_version=SAC_REGISTRY_VERSION,
     ), None
@@ -472,10 +613,32 @@ def _synthesize_metadata_fallback_kpis(
             "reason_for_selection": m.kpi_suitability_reason or f"Selected from classified {m.semantic_type} measures ({m.additivity.value if m.additivity else 'undetermined'}).",
         })
 
+    # Enrich with SAC-style calculated measures (e.g. Gross Margin %, Return Rate %) when capacity remains
+    if len(raw_recs) < target_max:
+        for calc_def in derive_calculated_measures(model):
+            if len(raw_recs) >= target_max:
+                break
+            primary = calc_def.primary_measure or (calc_def.required_source_fields[0] if calc_def.required_source_fields else None)
+            if not primary:
+                continue
+            dims = _pick_default_dimensions(model, candidates[0], limit=3)
+            raw_recs.append({
+                "kpi_name": calc_def.name,
+                "source_measure": primary,
+                "source_measures": calc_def.required_source_fields,
+                "business_explanation": calc_def.business_description,
+                "formula": calc_def.formula,
+                "aggregation": "FORMULA",
+                "suitable_dimensions": dims,
+                "recommended_chart": "line" if model.summary.has_time else "bar_column",
+                "reason_for_selection": f"Derived SAC calculated measure ({calc_def.output_data_type}).",
+            })
+
     return raw_recs
 
 
-def _parse_llm_json(response_text: str) -> List[Dict[str, Any]]:
+def _parse_llm_kpi_envelope(response_text: str) -> Tuple[List[Dict[str, Any]], Optional[str], Optional[str]]:
+    """Parse LLM JSON response, extracting optional business_context & count_rationale alongside kpis."""
     cleaned = response_text.strip()
     if cleaned.startswith("```json"):
         cleaned = cleaned[7:]
@@ -494,65 +657,181 @@ def _parse_llm_json(response_text: str) -> List[Dict[str, Any]]:
         parsed = json.loads(match.group(0))
 
     if isinstance(parsed, dict):
+        biz_ctx = str(parsed.get("business_context") or "").strip() or None
+        cnt_rat = str(parsed.get("count_rationale") or "").strip() or None
         for key in ("kpis", "recommendations", "kpi_recommendations", "items", "data"):
             if isinstance(parsed.get(key), list):
-                return parsed[key]
+                return parsed[key], biz_ctx, cnt_rat
         for v in parsed.values():
             if isinstance(v, list):
-                return v
-        return []
-    return parsed if isinstance(parsed, list) else []
+                return v, biz_ctx, cnt_rat
+        return [], biz_ctx, cnt_rat
+    return (parsed if isinstance(parsed, list) else []), None, None
+
+
+def _parse_llm_json(response_text: str) -> List[Dict[str, Any]]:
+    kpis, _, _ = _parse_llm_kpi_envelope(response_text)
+    return kpis
+
+
+_CURRENCY_SUFFIX_RE = re.compile(
+    r"(InEUR|InUSD|InGBP|InINR|InJPY|InCHF|InAUD|InCAD|InCompanyCodeCurrency|InTransactionCurrency|InGlobalCurrency)$",
+    flags=re.IGNORECASE,
+)
+
+
+def _semantic_concept_key(rec: KpiRecommendation) -> Tuple[str, str]:
+    """
+    Normalize currency-variant measure names and trivial single-field aggregation
+    formulas (e.g. 'SUM(NetAmountInEUR)' vs 'SUM(NetAmountInUSD)') so semantically
+    equivalent KPIs map to the same business-metric identity.
+    """
+    agg_u = (rec.aggregation or "SUM").upper()
+    if rec.formula:
+        f_clean = re.sub(r"\s+", "", rec.formula)
+        single_agg_m = re.fullmatch(
+            r"(SUM|AVG|MIN|MAX|COUNT|COUNT_DISTINCT)\(([A-Za-z_][A-Za-z0-9_]*)\)",
+            f_clean,
+            flags=re.IGNORECASE,
+        )
+        if single_agg_m:
+            base = _CURRENCY_SUFFIX_RE.sub("", single_agg_m.group(2)).lower()
+            return (base, single_agg_m.group(1).upper())
+        # Normalize currency suffixes inside compound formulas for deduplication
+        norm_f = re.sub(
+            r"([A-Za-z_][A-Za-z0-9_]*)(?:InEUR|InUSD|InGBP|InINR|InJPY|InCHF|InAUD|InCAD|InCompanyCodeCurrency|InTransactionCurrency|InGlobalCurrency)\b",
+            r"\1",
+            f_clean,
+            flags=re.IGNORECASE,
+        ).lower()
+        return ("formula", norm_f)
+    base = _CURRENCY_SUFFIX_RE.sub("", rec.source_measure).lower()
+    return (base, agg_u)
 
 
 def recommend_kpis(
     classified_model: ClassifiedModel,
-    target_min: int = 5,
-    target_max: int = 6,
+    target_min: int = GLOBAL_KPI_MIN,
+    target_max: int = GLOBAL_KPI_TARGET,
+    prepared_context: Optional[Dict[str, Any]] = None,
+    deadline_monotonic: Optional[float] = None,
 ) -> KpiRecommendationResponse:
     """
-    Recommend and strictly validate 5–6 business KPIs from classified metadata ONLY.
-    Sample or live data records are never accepted or passed into this function.
+    Global KPI Recommendation Orchestrator:
+    Aims for 6 (minimum 5) valid, distinct KPIs for EVERY CDS model, using bounded
+    progress-tracked LLM continuation and deterministic validation.
+    Reuses `prepared_context` when supplied to avoid rebuilding metadata.
     """
-    metadata_payload = _build_metadata_only_payload(classified_model)
+    from agents.cds_metadata_context import clone_sanitized_context
+    metadata_payload = (
+        clone_sanitized_context(prepared_context)
+        if prepared_context is not None
+        else _build_metadata_only_payload(classified_model)
+    )
     valid_measures = {
         m.technical_name: m
-        for m in classified_model.kpi_suitable_measures
+        for m in (classified_model.kpi_suitable_measures or classified_model.measures)
         if not m.is_hidden
     }
+    for m in classified_model.measures:
+        if not m.is_hidden and not m.is_key and m.technical_name not in valid_measures:
+            if m.semantic_type in ("currency", "quantity", "ratio", "duration", "count", "numeric"):
+                valid_measures[m.technical_name] = m
     valid_dimensions = {
         d.technical_name: d
         for d in classified_model.dimensions
         if not d.is_hidden
     }
 
-    system_prompt = f"""You are an enterprise SAP Analytics & BI Architect.
-Analyze ONLY the provided analytical model metadata and automatic classifications (no raw data rows are provided by design).
+    system_prompt = f"""You are a universal enterprise SAP Analytics & BI Consultant.
+Analyze ONLY the provided CDS metadata (no raw data rows are provided by design). Never assume a predefined domain, model name, or industry.
 
-Recommend the best {target_min} to {target_max} executive KPIs grounded strictly in the model's KPI-suitable measures and dimensions.
+First, infer the CDS view's business domain, core business process, key analytical questions, meaningful measures/dimensions, and currency/unit conventions purely from the metadata.
+
+Select the {target_min} to {target_max} strongest, non-redundant KPIs (prefer {target_max} when sufficient valid measures exist; select {target_min} when only five strong distinct KPIs are available; return fewer than {target_min} ONLY when fewer than {target_min} genuinely valid, distinct KPIs can be constructed from the metadata).
+Consider all distinct business perspectives supported by metadata: overall performance, financial exposure, operational performance, growth/achievement ratios, risk/exceptions (including valid KPIs whose current value may be zero), and volume/activity.
+When fewer than {target_max} direct additive measures exist, evaluate mathematically valid derived KPIs (e.g., achievement %, overdue %, net variance) using compatible units/currencies and exact measure technical_name values.
+Never generate weak, redundant, or invented KPIs, and never return only 1-2 KPIs when the metadata supports {target_min}-{target_max} distinct business KPIs.
 
 STRICT RULES:
 1. NEVER invent measures, columns, or calculations unsupported by the metadata.
 2. NEVER reference hidden or non-KPI-suitable measures.
-3. For direct measures, set "formula": null. For derived KPIs (e.g., difference or percentage ratio), write a clear arithmetic formula using ONLY exact measure technical_name identifiers from the metadata (e.g., "(MeasureA - MeasureB) / MeasureA * 100").
-4. Respect additivity: flag semi-additive snapshots (LAST/SNAPSHOT) and non-additive ratios/averages/distinct counts appropriately.
-5. Select 2 to 3 exact dimension technical_name values from the metadata for "suitable_dimensions". Do NOT include currency/unit descriptor fields.
-6. Choose "recommended_chart" strictly from: {sorted(SUPPORTED_CHARTS)}.
-7. Output a valid JSON object: {{"kpis": [ ... ]}} with NO markdown fences.
+3. Avoid selecting multiple versions of the same KPI merely because different technical fields represent different currency variants; retain multiple currency variants ONLY when both provide distinct analytical value with clearly distinguished names and rationale.
+4. For direct measures, set "formula": null. For derived KPIs (e.g., percentage ratios, margins, averages), write a clear arithmetic formula using ONLY exact measure technical_name identifiers (e.g., "(SUM(MeasureA) / SUM(MeasureB)) * 100") and ensure compatible currencies/units.
+5. Respect additivity: NEVER use SUM on non-additive measures; flag semi-additive snapshots and non-additive ratios/averages/distinct counts appropriately.
+6. Select 2 to 3 exact dimension technical_name values from the metadata for "suitable_dimensions".
+7. Choose "recommended_chart" strictly from: {sorted(SUPPORTED_CHARTS)}.
+8. Output a valid JSON object: {{"business_context": "...", "count_rationale": "...", "kpis": [ ... ]}} with NO markdown fences.
 
 Each object inside "kpis" MUST include:
-- "kpi_name": concise executive title (2-5 words)
+- "kpi_id": short snake_case id (e.g. "kpi_net_revenue")
+- "kpi_name": concise business-friendly title (2-5 words)
 - "source_measure": primary exact measure technical_name
 - "source_measures": array of all exact measure technical_name values used
-- "business_explanation": clear business meaning in 1-2 sentences
-- "formula": arithmetic formula using exact technical_name fields, or null if direct aggregation
-- "aggregation": SUM, AVG, MIN, MAX, LAST, FIRST, COUNT, COUNT_DISTINCT, or FORMULA
+- "business_explanation": clear business definition in 1-2 sentences
+- "business_question": concise business question this KPI answers
+- "formula": arithmetic formula using exact technical_name fields, or null if direct aggregation or cannot be verified
+- "numerator_field": exact technical_name of numerator measure for ratios/percentages, or null
+- "denominator_field": exact technical_name of denominator measure for ratios/percentages, or null
+- "weight_field": exact technical_name of weight measure when weighted average applies, or null
+- "period_days_field": exact technical_name of reporting-period days field for DSO/time ratios, or null
+- "dependencies": array of all exact technical_name fields required by the formula
+- "aggregation": SUM, AVG, MIN, MAX, LAST, FIRST, COUNT, COUNT_DISTINCT, or FORMULA (never guess SUM for non-additive or UNKNOWN aggregation fields)
+- "business_category": e.g. Revenue, Profitability, Volume, Cost, Efficiency, Quality, Risk
+- "analytical_purpose": what business question this KPI answers
+- "recommendation_score": 0-100 score reflecting business relevance, data availability, and non-redundancy
+- "business_direction": "higher_is_better" | "lower_is_better" | "neutral" | "unclassified" (use "unclassified" if unclear; e.g., returns/cost are "lower_is_better", revenue/margin are "higher_is_better")
+- "comparison_meaningful": boolean whether period/target comparison is meaningful
+- "comparison_metric": e.g., "Previous Year" | "Previous Period" | null
+- "trend_representation": "arrow_with_pct" | "sparkline_with_pct" | "delta_only" | "none"
+- "semantic_color_rule": {{"increase": "#HEX", "decrease": "#HEX", "neutral": "#HEX"}} (e.g., for Returns Amount increase is red #D04452; for Revenue increase is green #13865C)
+- "business_interpretation": concise business meaning of upward/downward movement (leave empty if unclassified)
 - "suitable_dimensions": array of 2-3 exact dimension technical_name values
 - "recommended_chart": valid chart ID from the allowed list
-- "reason_for_selection": why this KPI and visualization were prioritized based on metadata signals"""
+- "reason_for_selection": why this KPI was prioritized"""
 
+    derived_opps = derive_calculated_measures(classified_model)
+    derived_summary = (
+        f"\nVALID DERIVED FORMULA OPPORTUNITIES ({len(derived_opps)}): "
+        + json.dumps([{"name": cm.name, "formula": cm.formula} for cm in derived_opps[:8]])
+        if derived_opps
+        else ""
+    )
+    ctx_meas_map = {m["technical_name"]: m for m in metadata_payload.get("measures", []) if isinstance(m, dict) and m.get("technical_name")}
+    eligible_measure_allowlist = [
+        {
+            "technical_name": m_obj.technical_name,
+            "data_type": m_obj.data_type,
+            "role": m_obj.role.value,
+            "semantic_type": m_obj.semantic_type,
+            "unit": m_obj.unit,
+            "currency_field": m_obj.currency_field,
+            "unit_field": m_obj.unit_field,
+            "aggregation": (
+                m_obj.aggregation.upper()
+                if (m_obj.aggregation and str(m_obj.aggregation).strip())
+                else ("NON_ADDITIVE_UNSPECIFIED" if m_obj.additivity == Additivity.NON_ADDITIVE else "UNKNOWN")
+            ),
+            "additivity": m_obj.additivity.value if m_obj.additivity else "undetermined",
+            "description": m_obj.description or m_obj.label,
+            "kpi_caveats": list(m_obj.kpi_caveats or []),
+            "safe_annotations": ctx_meas_map.get(m_obj.technical_name, {}).get("safe_annotations", {}),
+        }
+        for m_obj in valid_measures.values()
+    ]
+    # Deduplicate measures in user_prompt: send eligible_measure_allowlist once instead of repeating them inside metadata_payload
+    compact_meta = {k: v for k, v in metadata_payload.items() if k != "measures"}
     user_prompt = (
-        "EXTRACTED METADATA & AUTOMATIC CLASSIFICATION (NO DATA ROWS):\n"
-        + json.dumps(metadata_payload, indent=2)
+        f"REQUIRED KPI COUNT: Select {target_max} (minimum {target_min}) DISTINCT, valid, high-value KPIs.\n"
+        f"AUTHORITATIVE ALLOWED EXACT MEASURE NAMES ({len(eligible_measure_allowlist)}): "
+        + json.dumps([m["technical_name"] for m in eligible_measure_allowlist]) + "\n"
+        "STRICT GROUNDING: You MUST reference ONLY exact field names from the allowlist above. "
+        "NEVER invent standard SAP field names or aliases not present in this list.\n\n"
+        "ELIGIBLE MEASURE DETAILS (NO DATA ROWS):\n"
+        + json.dumps(eligible_measure_allowlist, indent=2) + "\n\n"
+        "MODEL CONTEXT & DIMENSIONS (NO DATA ROWS):\n"
+        + json.dumps(compact_meta, indent=2)
+        + derived_summary
     )
 
     prompt_digest = hashlib.sha256((system_prompt + "\n" + user_prompt).encode("utf-8")).hexdigest()
@@ -567,18 +846,45 @@ Each object inside "kpis" MUST include:
     has_llm_key = bool(config.GEMINI_API_KEY or config.GEMINI_API_KEY_2 or config.GROQ_API_KEY or config.OPENROUTER_API_KEY)
     raw_candidates: List[Dict[str, Any]] = []
     generation_source = "metadata_fallback"
+    actual_provider: Optional[str] = None
+    actual_model: Optional[str] = None
+    business_context: Optional[str] = None
+    count_rationale: Optional[str] = None
     llm_status_message = ""
+    trace_entry = AIExecutionTraceEntry(component_name="kpi_recommendations", status="fallback")
 
     if has_llm_key:
         try:
-            console.print(f"[cyan][KPI Recommender] Sending metadata-only prompt (0 data rows) to Gemini for {classified_model.model_id}...[/cyan]")
-            response_text = generate_recommendation(system_prompt, user_prompt)
-            if response_text:
-                parsed = _parse_llm_json(response_text)
+            console.print(f"[cyan][KPI Recommender] Sending metadata-only prompt (0 data rows) to LLM for {classified_model.model_id}...[/cyan]")
+            llm_res = generate_recommendation_with_meta(
+                system_prompt, user_prompt, deadline_monotonic=deadline_monotonic
+            ) if deadline_monotonic is not None else generate_recommendation_with_meta(system_prompt, user_prompt)
+            trace_entry.latency_ms = llm_res.latency_ms
+            trace_entry.attempts = llm_res.attempts
+            trace_entry.fallback_used = llm_res.fallback_used
+            trace_entry.skipped_due_to_circuit = bool(getattr(llm_res, "skipped_due_to_circuit", False))
+            trace_entry.error_category = llm_res.error_category
+            trace_entry.http_status = getattr(llm_res, "http_status", None)
+            trace_entry.input_tokens = llm_res.input_tokens
+            trace_entry.output_tokens = llm_res.output_tokens
+            trace_entry.stage_deadline_seconds = getattr(llm_res, "stage_deadline_seconds", None)
+            trace_entry.stage_elapsed_ms = float(getattr(llm_res, "stage_elapsed_ms", 0.0) or 0.0)
+            trace_entry.remaining_budget_ms = getattr(llm_res, "remaining_budget_ms", None)
+            trace_entry.semaphore_wait_ms = float(getattr(llm_res, "semaphore_wait_ms", 0.0) or 0.0)
+            trace_entry.provider_request_ms = float(getattr(llm_res, "provider_request_ms", 0.0) or 0.0)
+            trace_entry.retry_delay_ms = float(getattr(llm_res, "retry_delay_ms", 0.0) or 0.0)
+            trace_entry.provider_attempt_count = int(getattr(llm_res, "provider_attempt_count", 0) or 0)
+            if llm_res.success and llm_res.generated_text:
+                parsed, business_context, count_rationale = _parse_llm_kpi_envelope(llm_res.generated_text)
                 if parsed:
                     raw_candidates = parsed
-                    generation_source = "gemini"
-                    llm_status_message = "KPIs recommended by Gemini using extracted metadata and classifications only (0 data rows sent)."
+                    actual_provider = llm_res.provider
+                    actual_model = llm_res.model
+                    generation_source = actual_provider or "llm"
+                    trace_entry.provider = actual_provider
+                    trace_entry.model = actual_model
+                    trace_entry.status = "success"
+                    llm_status_message = f"KPIs recommended by {actual_provider} ({actual_model}) using extracted metadata only (0 data rows sent)."
                 else:
                     llm_status_message = "LLM returned an empty KPI list; used metadata-driven fallback."
             else:
@@ -586,8 +892,10 @@ Each object inside "kpis" MUST include:
         except Exception as exc:
             console.print(f"[yellow][KPI Recommender] LLM call failed ({exc}); using metadata-driven fallback.[/yellow]")
             llm_status_message = f"LLM call failed; used metadata-driven fallback ({exc})."
+            trace_entry.error_category = "parse_or_runtime_error"
     else:
-        llm_status_message = "No GEMINI_API_KEY configured in environment; generated metadata-driven fallback KPIs without calling external LLM."
+        llm_status_message = "No LLM API key configured in environment; generated metadata-driven fallback KPIs without calling external LLM."
+        trace_entry.error_category = "no_valid_keys"
 
     if not raw_candidates:
         raw_candidates = _synthesize_metadata_fallback_kpis(classified_model, target_max=target_max)
@@ -597,54 +905,211 @@ Each object inside "kpis" MUST include:
     repaired_count = 0
     seen_names: Set[str] = set()
     seen_signatures: Set[Tuple[str, Optional[str]]] = set()
+    seen_concepts: Set[Tuple[str, str]] = set()
 
-    for idx, raw_item in enumerate(raw_candidates):
-        if not isinstance(raw_item, dict):
-            rejected_reasons.append(f"Candidate #{idx + 1}: not a JSON object.")
-            continue
-        rec, err = _validate_kpi_candidate(raw_item, idx, classified_model, valid_measures, valid_dimensions)
-        if err or rec is None:
-            rejected_reasons.append(err or f"Candidate #{idx + 1}: invalid.")
-            continue
-        name_key = rec.kpi_name.lower()
-        sig = (rec.source_measure, rec.formula)
-        if name_key in seen_names or sig in seen_signatures:
-            rejected_reasons.append(f"Candidate '{rec.kpi_name}': duplicate KPI skipped.")
-            continue
-        seen_names.add(name_key)
-        seen_signatures.add(sig)
-        if rec.validation_status == "repaired":
-            repaired_count += 1
-        accepted.append(rec)
-        if len(accepted) >= target_max:
-            break
+    def _ingest_candidates(cand_list: List[Dict[str, Any]], start_idx: int = 0) -> int:
+        nonlocal repaired_count
+        added_now = 0
+        for offset, raw_item in enumerate(cand_list):
+            if not isinstance(raw_item, dict):
+                rejected_reasons.append(f"Candidate #{start_idx + offset + 1}: not a JSON object.")
+                continue
+            rec, err = _validate_kpi_candidate(raw_item, start_idx + offset, classified_model, valid_measures, valid_dimensions)
+            if err or rec is None:
+                rejected_reasons.append(err or f"Candidate #{start_idx + offset + 1}: invalid.")
+                continue
+            name_key = rec.kpi_name.lower()
+            sig = (rec.source_measure, rec.formula)
+            concept_key = _semantic_concept_key(rec)
+            if name_key in seen_names or sig in seen_signatures:
+                rejected_reasons.append(f"Candidate '{rec.kpi_name}': duplicate KPI skipped.")
+                continue
+            if concept_key in seen_concepts:
+                has_explicit_curr_rationale = "currency" in (rec.reason_for_selection or "").lower() and "both" in (rec.reason_for_selection or "").lower()
+                if not has_explicit_curr_rationale:
+                    rejected_reasons.append(f"Candidate '{rec.kpi_name}': redundant semantic/currency variant of '{concept_key[0]}' skipped.")
+                    continue
+            seen_names.add(name_key)
+            seen_signatures.add(sig)
+            seen_concepts.add(concept_key)
+            if rec.validation_status == "repaired":
+                repaired_count += 1
+            m_obj = valid_measures.get(rec.source_measure)
+            if m_obj and contains_technical_token(rec.kpi_name, [rec.source_measure]):
+                rec.kpi_name = build_business_kpi_title(m_obj, rec.aggregation, rec.kpi_name)
+            accepted.append(rec)
+            added_now += 1
+        return added_now
 
-    # If LLM produced fewer than target_min valid KPIs after strict validation, top up from metadata-driven fallback
-    if len(accepted) < target_min and len(valid_measures) >= target_min:
-        fallback_items = _synthesize_metadata_fallback_kpis(classified_model, target_max=len(valid_measures))
+    _ingest_candidates(raw_candidates, 0)
+
+    # Centralized global continuation strategy: aim for target_max (6), minimum target_min (5)
+    total_candidates_seen = len(raw_candidates)
+    raw_gemini_count = len(raw_candidates) if generation_source != "metadata_fallback" else 0
+    continuation_calls = 0
+    continuation_stop_reason = "not_needed"
+    if generation_source != "metadata_fallback" and has_llm_key:
+        stagnant_calls = 0
+        for _followup in range(MAX_KPI_CONTINUATION_CALLS):
+            used_measures = {r.source_measure for r in accepted}
+            unused_measures = [
+                m for m, m_obj in valid_measures.items()
+                if m not in used_measures
+                and (
+                    re.sub(r"(InEUR|InUSD|InGBP|InINR|InCompanyCodeCurrency|InTransactionCurrency|InGlobalCurrency)$", "", m, flags=re.IGNORECASE).lower(),
+                    (m_obj.aggregation or "SUM").upper(),
+                ) not in seen_concepts
+            ]
+            unused_derived = [
+                cm.formula for cm in derived_opps
+                if ("formula", re.sub(r"\s+", "", cm.formula).lower()) not in seen_concepts
+            ]
+            if len(accepted) >= target_max:
+                continuation_stop_reason = "target_reached"
+                break
+            if not unused_measures and not unused_derived:
+                continuation_stop_reason = "no_unused_measures_or_formulas"
+                break
+            needed = target_max - len(accepted)
+            rej_hint = f"\nPreviously REJECTED KPIs & reasons (DO NOT repeat these field names or errors): {rejected_reasons[-6:]}" if rejected_reasons else ""
+            derived_hint = f"\nValid derived formula opportunities: {unused_derived[:6]}" if unused_derived else ""
+            compact_followup = (
+                f"Model: {classified_model.model_id} ({classified_model.display_name}).\n"
+                f"Previously accepted KPIs ({len(accepted)}): {[r.kpi_name for r in accepted]} using {sorted(used_measures)}.\n"
+                f"Target: {target_max} distinct valid KPIs (minimum {target_min}). Need {needed} more.\n"
+                f"ALLOWED EXACT MEASURE NAMES: {sorted(valid_measures.keys())}.\n"
+                f"Unused valid measures: {unused_measures}.{derived_hint}{rej_hint}\n"
+                f"Valid dimensions: {sorted(valid_dimensions.keys())[:20]}.\n"
+                "STRICT GROUNDING: Reference ONLY exact field names from ALLOWED EXACT MEASURE NAMES above. "
+                "Do NOT repeat accepted KPIs or invent nonexistent field names. "
+                'Return ONLY JSON: {"kpis": [ ... ]}.'
+            )
+            try:
+                continuation_calls += 1
+                fu_res = generate_recommendation_with_meta(
+                    system_prompt, compact_followup, deadline_monotonic=deadline_monotonic
+                ) if deadline_monotonic is not None else generate_recommendation_with_meta(system_prompt, compact_followup)
+                trace_entry.attempts += int(fu_res.attempts or 0)
+                trace_entry.latency_ms = round(trace_entry.latency_ms + float(fu_res.latency_ms or 0.0), 1)
+                trace_entry.fallback_used = trace_entry.fallback_used or bool(fu_res.fallback_used)
+                if fu_res.input_tokens is not None:
+                    trace_entry.input_tokens = (trace_entry.input_tokens or 0) + fu_res.input_tokens
+                if fu_res.output_tokens is not None:
+                    trace_entry.output_tokens = (trace_entry.output_tokens or 0) + fu_res.output_tokens
+                if not (fu_res.success and fu_res.generated_text):
+                    err_cat = fu_res.error_category or "unknown"
+                    continuation_stop_reason = f"llm_call_failed:{err_cat}"
+                    break
+                fu_parsed, _, _ = _parse_llm_kpi_envelope(fu_res.generated_text)
+                if not fu_parsed:
+                    stagnant_calls += 1
+                    if stagnant_calls >= 2:
+                        continuation_stop_reason = "empty_continuation_responses"
+                        break
+                    continue
+                if fu_parsed == raw_candidates and _followup == 0:
+                    continuation_stop_reason = "repeated_initial_response"
+                    break
+                total_candidates_seen += len(fu_parsed)
+                added = _ingest_candidates(fu_parsed, total_candidates_seen)
+                if added == 0:
+                    stagnant_calls += 1
+                    if stagnant_calls >= 2:
+                        continuation_stop_reason = "no_new_valid_candidates"
+                        break
+                else:
+                    stagnant_calls = 0
+            except Exception:
+                continuation_stop_reason = "continuation_exception"
+                break
+        if continuation_stop_reason == "not_needed" and continuation_calls > 0:
+            continuation_stop_reason = "max_continuations_reached"
+    elif generation_source == "metadata_fallback":
+        continuation_stop_reason = "llm_unavailable_fallback"
+
+    # Rank and select top target_max KPIs with category diversity (do not pad weak KPIs when LLM succeeded)
+    if len(accepted) > 1 and generation_source != "metadata_fallback":
+        ranked: List[KpiRecommendation] = []
+        seen_cats: Set[str] = set()
+        remaining = sorted(accepted, key=lambda r: r.llm_score if r.llm_score is not None else 80.0, reverse=True)
+        while remaining and len(ranked) < target_max:
+            best_i = 0
+            best_val = -1e9
+            for i, cand in enumerate(remaining):
+                base_sc = cand.llm_score if cand.llm_score is not None else 80.0
+                cat = (cand.business_category or cand.format_hint or "general").lower()
+                div_bonus = 6.0 if cat not in seen_cats else 0.0
+                if base_sc + div_bonus > best_val:
+                    best_val = base_sc + div_bonus
+                    best_i = i
+            chosen = remaining.pop(best_i)
+            seen_cats.add((chosen.business_category or chosen.format_hint or "general").lower())
+            ranked.append(chosen)
+        accepted = ranked
+    else:
+        accepted = accepted[:target_max]
+
+    # Fall back to deterministic metadata KPIs ONLY when LLM yielded zero valid KPIs
+    if not accepted and valid_measures:
+        generation_source = "metadata_fallback"
+        actual_provider = None
+        actual_model = None
+        trace_entry.provider = None
+        trace_entry.model = None
+        trace_entry.status = "fallback"
+        fallback_items = _synthesize_metadata_fallback_kpis(classified_model, target_max=target_max)
         for idx, fb in enumerate(fallback_items):
-            if len(accepted) >= target_min:
+            if len(accepted) >= target_max:
                 break
             rec, err = _validate_kpi_candidate(fb, idx, classified_model, valid_measures, valid_dimensions)
             if rec and rec.kpi_name.lower() not in seen_names and (rec.source_measure, rec.formula) not in seen_signatures:
-                rec.validation_notes.append("Added to meet minimum KPI recommendation target.")
                 accepted.append(rec)
                 seen_names.add(rec.kpi_name.lower())
                 seen_signatures.add((rec.source_measure, rec.formula))
 
     validation = KpiValidationReport(
-        total_candidates=len(raw_candidates),
+        total_candidates=total_candidates_seen,
         accepted_count=len(accepted),
         repaired_count=repaired_count,
         rejected_count=len(rejected_reasons),
         rejected_reasons=rejected_reasons,
+        pipeline_diagnostics={
+            "target_kpi_count": target_max,
+            "min_kpi_count": target_min,
+            "raw_gemini_count": raw_gemini_count,
+            "eligible_measure_count": len(valid_measures),
+            "derived_opportunity_count": len(derived_opps),
+            "final_accepted_count": len(accepted),
+            "continuation_calls": continuation_calls,
+            "continuation_stop_reason": continuation_stop_reason,
+        },
     )
+
+    distinct_opportunities = len({
+        (
+            re.sub(r"(InEUR|InUSD|InGBP|InINR|InCompanyCodeCurrency|InTransactionCurrency|InGlobalCurrency)$", "", m, flags=re.IGNORECASE).lower(),
+            (m_obj.aggregation or "SUM").upper(),
+        )
+        for m, m_obj in valid_measures.items()
+    }) + len(derived_opps)
+    if len(accepted) >= target_min:
+        rec_count_status = "target_met"
+    elif distinct_opportunities < target_min:
+        rec_count_status = "insufficient_candidates"
+    else:
+        rec_count_status = "exhausted_partial"
 
     return KpiRecommendationResponse(
         model_id=classified_model.model_id,
         generation_source=generation_source,
+        provider=actual_provider,
+        model=actual_model,
+        business_context=business_context,
+        count_rationale=count_rationale or f"Selected {len(accepted)} non-redundant KPI(s) based on {classified_model.display_name} metadata.",
+        recommendation_count_status=rec_count_status,
         llm_status_message=llm_status_message,
         kpis=accepted,
         validation=validation,
         llm_isolation=isolation_audit,
+        execution_trace=trace_entry,
     )

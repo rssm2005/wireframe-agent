@@ -1,11 +1,14 @@
 import asyncio
-import concurrent.futures
+from contextlib import asynccontextmanager
 import hashlib
+import hmac
 import json
-from typing import List
+import logging
+import time
+from typing import Any, Dict, List
 import uvicorn
-from fastapi import FastAPI, HTTPException
-from fastapi.responses import StreamingResponse
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from rich.console import Console
 from rich.panel import Panel
@@ -13,19 +16,24 @@ from rich.panel import Panel
 import config
 from utils.models import (
     SimulateDriftRequest, StoryResponse, DriftResponse,
-    RecommendChartsRequest, RecommendChartsResponse, ChartSelectionRequest,
-    DemoModelRequest, DemoPreviewDataRequest, DemoWireframeRequest,
+    RecommendChartsRequest, ChartSelectionRequest,
     CDSViewRequest, CDSDataExtractionRequest, CDSUnderstandRequest,
     CDSRecommendKpisRequest, CDSValidateKpiRequest, CDSWireframeRequest,
     CDSAnalyzeModelRequest, CDSCrossModelRequest, CDSValidateChartRequest,
     CDSGenerateDashboardsRequest, CDSLLMDesignRequest,
+    CDSRecommendFiltersRequest, CDSFilterQueryRequest, CDSValueHelpRequest,
 )
 from adapters import CDSConsumptionViewAdapter, CDSMetadataExtractionService
-from agents.profiler import profile_fields, build_shape
-from agents.selector import select_charts
+from agents.profiler import profile_fields
 from agents.classifier import classify_model
-from agents.data_generator import generate_simulated_preview
 from agents.kpi_recommender import recommend_kpis, KpiRecommendation
+from agents.cds_metadata_context import build_sanitized_cds_context
+from clients.llm_client import (
+    LLM_REQUEST_DEADLINE_SECONDS,
+    get_llm_concurrency_stats,
+    log_effective_llm_chain,
+)
+from agents.filter_recommender import recommend_input_filters
 from agents.wireframe_builder import build_demo_wireframe
 from agents.cds_data_service import (
     CDSDataPreviewService,
@@ -56,25 +64,59 @@ from agents.drift import find_missing_fields, propose_repairs, triage, apply_rep
 from app.adt_client import SAPADTError, resolve_default_cds_params, sap_adt_client
 from app.router import router as adt_router
 
+console = Console()
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    console.print(Panel.fit("[bold green]Junior SAC Agent API Started[/bold green]\nReady to receive CDS metadata and generate SAC stories."))
+    log_effective_llm_chain()
+    yield
+
+
 app = FastAPI(
     title="Junior SAC Agent API",
     description="Automated BI Developer Agent for SAP S/4HANA CDS to SAC",
-    version="1.0.0"
+    version="1.0.0",
+    lifespan=lifespan,
 )
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=config.ALLOWED_ORIGINS,
     allow_credentials=False,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type", "X-API-Key"],
 )
 
-console = Console()
+_PUBLIC_PATHS = {"/health", "/", "/docs", "/openapi.json", "/redoc"}
+_logger = logging.getLogger("sac_agent_api")
 
-@app.on_event("startup")
-async def startup_event():
-    console.print(Panel.fit("[bold green]Junior SAC Agent API Started[/bold green]\nReady to receive BDC metadata and generate SAC stories."))
+
+@app.middleware("http")
+async def api_auth_middleware(request: Request, call_next):
+    """Enforce Bearer / X-API-Key authentication on API routes when API_AUTH_TOKEN is configured."""
+    token = (config.API_AUTH_TOKEN or "").strip()
+    if not token or request.method == "OPTIONS" or request.url.path in _PUBLIC_PATHS:
+        return await call_next(request)
+    if not request.url.path.startswith("/api/"):
+        return await call_next(request)
+
+    auth_header = request.headers.get("Authorization", "")
+    provided = ""
+    if auth_header.lower().startswith("bearer "):
+        provided = auth_header[7:].strip()
+    if not provided:
+        provided = request.headers.get("X-API-Key", "").strip()
+
+    if not provided or not hmac.compare_digest(provided, token):
+        return JSONResponse(status_code=401, content={"detail": "Unauthorized: missing or invalid API token."})
+
+    return await call_next(request)
+
+from pipeline.routes import router as blueprint_router
+app.include_router(blueprint_router)
+
 
 @app.get("/health")
 def health_check():
@@ -190,116 +232,14 @@ def simulate_drift(request: SimulateDriftRequest):
     )
 
 # ============================================================================
-# Demo Mode Endpoints (Disabled — CDS ADT Only)
+# SAC Visualization Registry Catalog (Legacy Demo routes removed — CDS ADT Only)
 # ============================================================================
-
-
-@app.get("/api/v1/demo/status")
-def demo_status():
-    return {
-        "demo_mode_available": True,
-        "requires_sap_oauth": False,
-        "gemini_configured": bool(config.GEMINI_API_KEY or config.GEMINI_API_KEY_2),
-        "fallback_llm_configured": bool(config.GROQ_API_KEY or config.OPENROUTER_API_KEY),
-        "sample_adapter": demo_adapter.source_type,
-        "future_adapters": ["s4hana_cds (placeholder)"],
-    }
 
 
 @app.get("/api/v1/demo/sac-registry")
 def demo_sac_registry():
     from utils.sac_visualization_registry import get_registry_catalog
     return get_registry_catalog()
-
-
-@app.get("/api/v1/demo/models")
-def demo_list_models():
-    models = demo_adapter.list_models()
-    return {
-        "models": [m.model_dump() for m in models],
-        "source_type": demo_adapter.source_type,
-        "requires_sap_oauth": False,
-    }
-
-
-@app.post("/api/v1/demo/extract-metadata")
-def demo_extract_metadata(req: DemoModelRequest):
-    try:
-        extracted = demo_adapter.extract_metadata(model_id=req.model_id, space_id=req.space_id)
-        return extracted.model_dump()
-    except FileNotFoundError as exc:
-        raise HTTPException(status_code=404, detail=str(exc))
-    except Exception as exc:
-        raise HTTPException(status_code=400, detail=f"Metadata extraction failed: {exc}")
-
-
-@app.post("/api/v1/demo/classify")
-def demo_classify(req: DemoModelRequest):
-    _, classified = _extract_and_classify(req.model_id, req.space_id)
-    return classified.model_dump()
-
-
-@app.post("/api/v1/demo/preview-data")
-def demo_preview_data(req: DemoPreviewDataRequest):
-    _, classified = _extract_and_classify(req.model_id, req.space_id)
-    rows = generate_simulated_preview(classified, num_rows=req.num_rows, seed=req.seed)
-    columns = [
-        {
-            "technical_name": f.technical_name,
-            "label": f.label,
-            "data_type": f.data_type,
-            "role": f.role.value,
-            "additivity": f.additivity.value if f.additivity else None,
-            "dimension_category": f.dimension_category.value if f.dimension_category else None,
-            "semantic_type": f.semantic_type,
-            "unit": f.unit,
-            "currency_field": f.currency_field,
-            "unit_field": f.unit_field,
-        }
-        for f in classified.fields
-        if not f.is_hidden
-    ]
-    return {
-        "model_id": classified.model_id,
-        "is_simulated": True,
-        "llm_isolated": True,
-        "disclaimer": f"SIMULATED DEMO DATA — {len(rows)} locally generated records for preview and cross-filtering only. Never sent to Gemini or any LLM.",
-        "row_count": len(rows),
-        "columns": columns,
-        "rows": rows,
-    }
-
-
-@app.post("/api/v1/demo/recommend-kpis")
-async def demo_recommend_kpis(req: DemoModelRequest):
-    # Strictly metadata-only: simulated preview rows are never generated or passed here.
-    _, classified = _extract_and_classify(req.model_id, req.space_id)
-    result = await asyncio.to_thread(recommend_kpis, classified, 5, 6)
-    return result.model_dump()
-
-
-@app.post("/api/v1/demo/generate-wireframe")
-def demo_generate_wireframe(req: DemoWireframeRequest):
-    _, classified = _extract_and_classify(req.model_id, req.space_id)
-    validated_kpis: List[KpiRecommendation] = []
-    if req.selected_kpis:
-        for item in req.selected_kpis:
-            try:
-                validated_kpis.append(KpiRecommendation(**item))
-            except Exception as exc:
-                raise HTTPException(status_code=422, detail=f"Invalid KPI specification: {exc}")
-    else:
-        kpi_resp = recommend_kpis(classified, target_min=5, target_max=6)
-        validated_kpis = kpi_resp.kpis
-
-    wireframe = build_demo_wireframe(classified, validated_kpis)
-    return {
-        **wireframe.model_dump(),
-        "available_metadata": {
-            "dimensions": {classified.model_id: [d.technical_name for d in classified.dimensions if not d.is_hidden]},
-            "measures": {classified.model_id: [m.technical_name for m in classified.kpi_suitable_measures]},
-        },
-    }
 
 
 cds_chart_recommender = ChartRecommendationService()
@@ -310,22 +250,28 @@ cds_multi_dash_gen = MultiDashboardGenerator()
 @app.post("/api/v1/cds/analyze-model")
 async def cds_analyze_single_model(req: CDSAnalyzeModelRequest):
     """Independent end-to-end analysis for ONE live SAP CDS Consumption View."""
+    t_start = time.perf_counter()
+    t_meta0 = time.perf_counter()
     pkg, classified = await _extract_and_classify_cds(req.model_id, req.space_id)
+    metadata_extraction_ms = round((time.perf_counter() - t_meta0) * 1000, 1)
+    # Single centralized sanitized CDS metadata context (0 business rows)
+    shared_cds_context = build_sanitized_cds_context(
+        classified,
+        model_parameters=pkg.metadata.model_annotations.get("parameters"),
+    )
+    # Independent stage-level execution budgets so KPI latency/retries NEVER starve Charts or Filters
+    kpi_deadline = time.monotonic() + max(1.0, float(getattr(config, "KPI_LLM_DEADLINE_SECONDS", 30.0)))
     policy = LlmDataSharingPolicy(**req.privacy_policy) if req.privacy_policy else LlmDataSharingPolicy()
 
     if req.preloaded_actual_rows:
         actual_rows = req.preloaded_actual_rows[: req.actual_limit]
         origin, is_live, fetch_note = "live_s4hana_adt", True, None
-        kpi_resp = await asyncio.to_thread(recommend_kpis, classified, 5, 6)
     else:
-        (actual_rows, origin, is_live, fetch_note), kpi_resp = await asyncio.gather(
-            _retrieve_live_actuals(
-                classified.model_id,
-                limit=req.actual_limit,
-                parameters=pkg.metadata.model_annotations.get("parameters"),
-                user_params=req.params,
-            ),
-            asyncio.to_thread(recommend_kpis, classified, 5, 6),
+        actual_rows, origin, is_live, fetch_note = await _retrieve_live_actuals(
+            classified.model_id,
+            limit=req.actual_limit,
+            parameters=pkg.metadata.model_annotations.get("parameters"),
+            user_params=req.params,
         )
     actual_rows = _align_rows_to_model(actual_rows, classified)
     privacy_report = cds_preview_service.apply_privacy_policy(actual_rows, classified, policy)
@@ -369,9 +315,148 @@ async def cds_analyze_single_model(req: CDSAnalyzeModelRequest):
         if not f.is_hidden
     ]
 
+    # Step 1: Run local CDS data understanding FIRST (fast, deterministic, 0 LLM calls)
+    t_und0 = time.perf_counter()
     understanding = cds_understanding_engine.analyze(classified, actual_rows, lineage_scope="actual_only")
+    data_understanding_ms = round((time.perf_counter() - t_und0) * 1000, 1)
+
+    # Step 2: Launch KPI, Chart, and Filter concurrently with independent stage budgets.
+    # Global Gemini concurrency remains bounded by _GEMINI_SEMAPHORE (default 2).
+    kpi_deadline = time.monotonic() + max(1.0, float(getattr(config, "KPI_LLM_DEADLINE_SECONDS", 30.0)))
+    chart_deadline = time.monotonic() + max(1.0, float(getattr(config, "CHART_LLM_DEADLINE_SECONDS", 30.0)))
+    filter_deadline = time.monotonic() + max(1.0, float(getattr(config, "FILTER_LLM_DEADLINE_SECONDS", 20.0)))
+
+    def _timed_kpis():
+        t0 = time.perf_counter()
+        res = recommend_kpis(
+            classified, 5, 6, shared_cds_context, kpi_deadline,
+        )
+        return res, round((time.perf_counter() - t0) * 1000, 1)
+
+    def _timed_charts():
+        t0 = time.perf_counter()
+        res = cds_chart_recommender.recommend(
+            classified, understanding, max_charts=5,
+            prepared_context=shared_cds_context, deadline_monotonic=chart_deadline,
+        )
+        return res, round((time.perf_counter() - t0) * 1000, 1)
+
+    def _timed_filters():
+        t0 = time.perf_counter()
+        res = recommend_input_filters(
+            classified, understanding, 6,
+            prepared_context=shared_cds_context, deadline_monotonic=filter_deadline,
+        )
+        return res, round((time.perf_counter() - t0) * 1000, 1)
+
+    kpi_outcome, chart_outcome, filter_outcome = await asyncio.gather(
+        asyncio.to_thread(_timed_kpis),
+        asyncio.to_thread(_timed_charts),
+        asyncio.to_thread(_timed_filters),
+        return_exceptions=True,
+    )
+
+    if isinstance(kpi_outcome, Exception):
+        from agents.kpi_recommender import KpiRecommendationResponse, KpiValidationReport, LlmIsolationAudit
+        from clients.llm_client import AIExecutionTraceEntry
+        console.print(f"[bold red]KPI recommendation failed for {classified.model_id}:[/bold red] {kpi_outcome}")
+        kpi_resp = KpiRecommendationResponse(
+            model_id=classified.model_id,
+            generation_source="error",
+            llm_status_message=f"KPI recommendation error: {type(kpi_outcome).__name__}",
+            kpis=[],
+            validation=KpiValidationReport(),
+            llm_isolation=LlmIsolationAudit(),
+            execution_trace=AIExecutionTraceEntry(
+                component_name="kpi_recommendations",
+                status="error",
+                error_category=f"stage_exception:{type(kpi_outcome).__name__}",
+            ),
+        )
+        kpi_recommendation_ms = 0.0
+    else:
+        kpi_resp, kpi_recommendation_ms = kpi_outcome
+
     scored_kpis = cds_kpi_scorer.score_all(kpi_resp.kpis, classified, understanding, actual_rows)
-    recommended_charts = cds_chart_recommender.recommend(classified, understanding, max_charts=6)
+
+    if isinstance(chart_outcome, Exception):
+        console.print(f"[bold red]Chart recommendation failed for {classified.model_id}:[/bold red] {chart_outcome}")
+        recommended_charts = []
+        chart_recommendation_ms = 0.0
+    else:
+        recommended_charts, chart_recommendation_ms = chart_outcome
+
+    filter_status = "ok"
+    filter_error = None
+    recommended_filters = []
+    filter_validation = {
+        "total_dimensions_analyzed": 0,
+        "total_candidates": 0,
+        "accepted_count": 0,
+        "repaired_count": 0,
+        "rejected_count": 0,
+        "rejected_reasons": [],
+    }
+    filter_generation_source = "error"
+    filter_recommendation_ms = 0.0
+    if isinstance(filter_outcome, Exception):
+        filter_status = "error"
+        filter_error = str(filter_outcome)
+        console.print(f"[bold red]Filter recommendation failed for {classified.model_id}:[/bold red] {filter_outcome}")
+    else:
+        filter_resp, filter_recommendation_ms = filter_outcome
+        recommended_filters = [f.model_dump() for f in filter_resp.filters]
+        filter_validation = filter_resp.validation.model_dump()
+        filter_generation_source = filter_resp.generation_source
+
+    total_analyze_ms = round((time.perf_counter() - t_start) * 1000, 1)
+    timings_ms = {
+        "metadata_extraction_ms": metadata_extraction_ms,
+        "kpi_recommendation_ms": kpi_recommendation_ms,
+        "data_understanding_ms": data_understanding_ms,
+        "chart_recommendation_ms": chart_recommendation_ms,
+        "filter_recommendation_ms": filter_recommendation_ms,
+        "total_analyze_ms": total_analyze_ms,
+    }
+    console.print(
+        f"[cyan][Analyze Timings][/cyan] {classified.model_id}: "
+        f"meta={metadata_extraction_ms}ms kpi={kpi_recommendation_ms}ms "
+        f"und={data_understanding_ms}ms chart={chart_recommendation_ms}ms "
+        f"filter={filter_recommendation_ms}ms total={total_analyze_ms}ms"
+    )
+
+    ai_execution_trace = []
+    if getattr(kpi_resp, "execution_trace", None) is not None:
+        ai_execution_trace.append(kpi_resp.execution_trace.model_dump())
+    for tr in getattr(cds_chart_recommender, "last_execution_traces", []) or []:
+        ai_execution_trace.append(tr.model_dump())
+    if not isinstance(filter_outcome, Exception) and getattr(filter_resp, "execution_trace", None) is not None:
+        ai_execution_trace.append(filter_resp.execution_trace.model_dump())
+
+    in_vals = [t["input_tokens"] for t in ai_execution_trace if t.get("input_tokens") is not None]
+    out_vals = [t["output_tokens"] for t in ai_execution_trace if t.get("output_tokens") is not None]
+    llm_usage_summary = {
+        "total_input_tokens": sum(in_vals) if in_vals else None,
+        "total_output_tokens": sum(out_vals) if out_vals else None,
+        "total_llm_requests": sum(int(t.get("attempts") or 0) for t in ai_execution_trace),
+        "per_task": {
+            t["component_name"]: {
+                "provider": t.get("provider"),
+                "model": t.get("model"),
+                "status": t.get("status"),
+                "input_tokens": t.get("input_tokens"),
+                "output_tokens": t.get("output_tokens"),
+                "attempts": t.get("attempts", 0),
+                "http_status": t.get("http_status"),
+                "error_category": t.get("error_category"),
+                "skipped_due_to_circuit": bool(t.get("skipped_due_to_circuit", False)),
+                "latency_ms": t.get("latency_ms", 0.0),
+            }
+            for t in ai_execution_trace
+        },
+        "shared_context_prepared_once": True,
+        "shared_context_field_count": len(shared_cds_context["measures"]) + len(shared_cds_context["dimensions"]),
+    }
 
     return {
         "model_id": classified.model_id,
@@ -386,7 +471,23 @@ async def cds_analyze_single_model(req: CDSAnalyzeModelRequest):
         "understanding": understanding.model_dump(),
         "scored_kpis": [s.model_dump() for s in scored_kpis],
         "recommended_charts": [c.model_dump() for c in recommended_charts],
+        "recommended_filters": recommended_filters,
+        "filter_validation": filter_validation,
+        "filter_generation_source": filter_generation_source,
+        "filter_status": filter_status,
+        "filter_error": filter_error,
+        "timings_ms": timings_ms,
         "generation_source": kpi_resp.generation_source,
+        "kpi_provider": getattr(kpi_resp, "provider", None),
+        "kpi_model": getattr(kpi_resp, "model", None),
+        "kpi_business_context": getattr(kpi_resp, "business_context", None),
+        "kpi_count_rationale": getattr(kpi_resp, "count_rationale", None),
+        "recommendation_count_status": getattr(kpi_resp, "recommendation_count_status", "target_met"),
+        "kpi_validation": kpi_resp.validation.model_dump(),
+        "chart_diagnostics": getattr(cds_chart_recommender, "last_rejection_diagnostics", {}),
+        "llm_concurrency": get_llm_concurrency_stats(),
+        "llm_usage_summary": llm_usage_summary,
+        "ai_execution_trace": ai_execution_trace,
         "llm_isolation": kpi_resp.llm_isolation.model_dump(),
     }
 
@@ -560,7 +661,7 @@ async def _retrieve_live_actuals(
                             pass
                 r["__lineage"] = "actual"
         return rows, "live_s4hana_adt", True, None
-    except (SAPADTError, SAPODataError) as exc:
+    except SAPADTError as exc:
         return [], "live_s4hana_adt_error", True, f"SAP ADT fetch warning ({exc.status_code}): {exc.detail}"
     except HTTPException as exc:
         return [], "live_s4hana_adt_error", True, f"SAP ADT fetch warning: {exc.detail}"
@@ -686,7 +787,7 @@ async def cds_recommend_kpis(req: CDSRecommendKpisRequest):
         actual_rows, _, _, _ = await _retrieve_live_actuals(classified.model_id, limit=20)
 
     # Strictly metadata-only LLM recommendation + deterministic understanding & 100-pt scoring
-    kpi_resp = await asyncio.to_thread(recommend_kpis, classified, 5, 6)
+    kpi_resp = await asyncio.to_thread(recommend_kpis, classified)
     understanding = cds_understanding_engine.analyze(classified, actual_rows, lineage_scope="actual_only")
     scored_kpis = cds_kpi_scorer.score_all(kpi_resp.kpis, classified, understanding, actual_rows)
 
@@ -698,6 +799,158 @@ async def cds_recommend_kpis(req: CDSRecommendKpisRequest):
         "llm_isolation": kpi_resp.llm_isolation.model_dump(),
         "validation_report": kpi_resp.validation.model_dump(),
     }
+
+
+@app.post("/api/v1/cds/recommend-filters")
+async def cds_recommend_filters(req: CDSRecommendFiltersRequest):
+    _, classified = await _extract_and_classify_cds(req.model_id, req.space_id)
+    actual_rows = req.actual_records
+    if not actual_rows:
+        actual_rows, _, _, _ = await _retrieve_live_actuals(classified.model_id, limit=20)
+    understanding = cds_understanding_engine.analyze(classified, actual_rows, lineage_scope="actual_only")
+    resp = await asyncio.to_thread(recommend_input_filters, classified, understanding, req.max_filters)
+    return resp.model_dump()
+
+
+def _build_abap_where_clauses(filters: List[Dict[str, Any]], classified) -> List[str]:
+    """Build validated ABAP SQL WHERE clauses from active dashboard filters."""
+    valid_fields = {f.technical_name.lower(): f.technical_name.upper() for f in classified.fields if not f.is_hidden}
+    clauses: List[str] = []
+    for flt in filters or []:
+        tech = str(flt.get("derivedFromDateField") or flt.get("technicalFieldName") or "").strip()
+        if not tech or tech.lower() not in valid_fields:
+            continue
+        col = valid_fields[tech.lower()]
+        gran = str(flt.get("derivedGranularity") or "").lower()
+        ctrl = str(flt.get("controlType") or "").lower()
+        val = flt.get("value")
+        if val is None or val == "" or val == "ALL" or (isinstance(val, list) and len(val) == 0):
+            continue
+
+        if ctrl == "date_range" and isinstance(val, dict):
+            start = str(val.get("start") or "").replace("-", "").replace("'", "''").strip()
+            end = str(val.get("end") or "").replace("-", "").replace("'", "''").strip()
+            if start and end:
+                clauses.append(f"{col} BETWEEN '{start}' AND '{end}'")
+            elif start:
+                clauses.append(f"{col} >= '{start}'")
+            elif end:
+                clauses.append(f"{col} <= '{end}'")
+            continue
+
+        vals = val if isinstance(val, list) else [val]
+        clean_vals = [str(v).replace("'", "''").strip() for v in vals if v is not None and str(v).strip() != ""]
+        if not clean_vals:
+            continue
+
+        if gran == "year":
+            or_parts = [f"{col} LIKE '{v[:4]}%'" for v in clean_vals if v[:4].isdigit()]
+            if or_parts:
+                clauses.append(f"( {' OR '.join(or_parts)} )")
+        elif gran == "month":
+            or_parts = []
+            for v in clean_vals:
+                digits = "".join(ch for ch in v if ch.isdigit())
+                if len(digits) == 6:
+                    or_parts.append(f"{col} LIKE '{digits}%'")
+                elif len(digits) in (1, 2):
+                    or_parts.append(f"{col} LIKE '____{digits.zfill(2)}%'")
+            if or_parts:
+                clauses.append(f"( {' OR '.join(or_parts)} )")
+        elif len(clean_vals) == 1:
+            clauses.append(f"{col} = '{clean_vals[0]}'")
+        else:
+            quoted = ", ".join(f"'{v}'" for v in clean_vals)
+            clauses.append(f"{col} IN ( {quoted} )")
+    return clauses
+
+
+@app.post("/api/v1/cds/filter-data")
+async def cds_filter_data(req: CDSFilterQueryRequest):
+    """Execute server-side filtered SAP ADT query; never silently substitutes synthetic data."""
+    pkg, classified = await _extract_and_classify_cds(req.model_id, req.space_id)
+    where_clauses = _build_abap_where_clauses(req.filters, classified)
+    try:
+        param_dict, param_types = resolve_default_cds_params(
+            pkg.metadata.model_annotations.get("parameters") or [], req.params or {}
+        )
+        res = await sap_adt_client.fetch_filtered_data_preview(
+            view_name=classified.model_id,
+            where_clauses=where_clauses or None,
+            top=req.top,
+            params=param_dict or None,
+            param_types=param_types or None,
+        )
+        rows = _align_rows_to_model(res.get("rows", []), classified)
+        for r in rows:
+            r["__lineage"] = "actual"
+        return {
+            "model_id": classified.model_id,
+            "sap_filtered": True,
+            "data_scope": "live_sap_filtered",
+            "is_sample": False,
+            "is_simulated": False,
+            "row_count": len(rows),
+            "total_rows": res.get("totalRows", len(rows)),
+            "where_clauses": where_clauses,
+            "rows": rows,
+            "limitation": (
+                "SAP ADT DataPreview caps row retrieval (up to 200 rows) and does not execute "
+                "server-side KPI aggregations; full enterprise aggregation requires OData V2/V4 Analytical Query or Ina."
+            ),
+        }
+    except Exception as exc:
+        _logger.warning("Live SAP ADT filtering unavailable for %s: %s", classified.model_id, exc)
+        return {
+            "model_id": classified.model_id,
+            "sap_filtered": False,
+            "data_scope": "sap_adt_unavailable",
+            "is_sample": False,
+            "is_simulated": False,
+            "row_count": 0,
+            "where_clauses": where_clauses,
+            "rows": [],
+            "limitation": "Live SAP ADT filtering is currently unavailable. Client-side filtering is applied only to loaded preview/exploratory records.",
+        }
+
+
+@app.post("/api/v1/cds/value-help")
+async def cds_value_help(req: CDSValueHelpRequest):
+    """Server-side paginated value search for high-cardinality dimensions via SAP ADT."""
+    pkg, classified = await _extract_and_classify_cds(req.model_id)
+    valid = {f.technical_name.lower(): f.technical_name for f in classified.fields if not f.is_hidden}
+    if req.field_name.lower() not in valid:
+        raise HTTPException(status_code=400, detail=f"Unknown field '{req.field_name}' for model '{req.model_id}'.")
+    try:
+        param_dict, param_types = resolve_default_cds_params(
+            pkg.metadata.model_annotations.get("parameters") or [], req.params or {}
+        )
+        values = await sap_adt_client.fetch_dimension_values(
+            view_name=classified.model_id,
+            field_name=valid[req.field_name.lower()],
+            search=req.search,
+            limit=req.limit + req.offset,
+            params=param_dict or None,
+            param_types=param_types or None,
+        )
+        paged = values[req.offset : req.offset + req.limit]
+        return {
+            "model_id": classified.model_id,
+            "field_name": valid[req.field_name.lower()],
+            "sap_value_help": True,
+            "values": paged,
+            "has_more": len(values) > req.offset + req.limit,
+        }
+    except Exception as exc:
+        _logger.warning("Live SAP value help unavailable for %s.%s: %s", classified.model_id, req.field_name, exc)
+        return {
+            "model_id": classified.model_id,
+            "field_name": valid[req.field_name.lower()],
+            "sap_value_help": False,
+            "values": [],
+            "has_more": False,
+            "limitation": "Live SAP value help is currently unavailable.",
+        }
 
 
 @app.post("/api/v1/cds/validate-kpi")

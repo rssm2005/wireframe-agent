@@ -60,93 +60,12 @@ function App() {
   const [editingKpiId, setEditingKpiId] = useState(null);
 
   const handleGetRecommendations = async () => {
-    const validModels = models.filter(m => m.spaceId && m.modelId).map(m => ({
-      space_id: m.spaceId.trim().replace(/\s+/g, '_'),
-      model_id: m.modelId.trim().replace(/\s+/g, '_')
-    }));
-
-    if (validModels.length === 0) {
-      alert("Please enter at least one Space ID and Model ID.");
-      return;
-    }
-
+    // Legacy SAP Datasphere endpoint (/api/v1/recommend-charts) is deprecated (HTTP 410).
+    // Direct users cleanly to the active SAP CDS workflow without issuing a failing request.
     setShowSpacesPanel(false);
-    setIsGenerating(true);
-    setError(null);
-    setRecommendations(null);
-    setStoryData(null);
-    setSearchTerm('');
-    setCurrentPageIndex(0);
-    setExpandedRec(null);
-    setMockDataset(null);
-    setLoadingStatus({ status: "Initializing connection...", step: 0, total: 4 });
-
-    try {
-      const response = await fetch(`${API_BASE}/api/v1/recommend-charts`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ models: validModels })
-      });
-
-      if (!response.ok) {
-        throw new Error(`HTTP error! status: ${response.status}`);
-      }
-
-      const reader = response.body.getReader();
-      const decoder = new TextDecoder();
-      let buffer = '';
-
-      while (true) {
-        const { value, done } = await reader.read();
-        if (done) break;
-
-        buffer += decoder.decode(value, { stream: true });
-        const lines = buffer.split('\n');
-        buffer = lines.pop();
-
-        for (const line of lines) {
-          if (!line.trim()) continue;
-
-          let jsonStr = line.trim();
-          if (jsonStr.startsWith('data:')) {
-            jsonStr = jsonStr.substring(5).trim();
-          }
-
-          let data;
-          try {
-            data = JSON.parse(jsonStr);
-          } catch (e) {
-            console.error("Failed to parse chunk:", line, e);
-            continue;
-          }
-
-          if (data.error) {
-            throw new Error(data.error);
-          } else if (data.status) {
-            setLoadingStatus({ status: data.status, step: data.step, total: data.total });
-          } else if (data.result) {
-            const resData = data.result;
-            if (resData.recommendations) {
-              setRecommendations(resData.recommendations);
-              setAvailableMetadata(resData.metadata || { dimensions: [], measures: [] });
-              const preSelected = resData.recommendations
-                .map((rec, i) => rec.is_recommended ? i : -1)
-                .filter(i => i !== -1);
-              setSelectedIndices(new Set(preSelected));
-              if (resData.mock_dataset) {
-                setMockDataset(resData.mock_dataset);
-              }
-            }
-          }
-        }
-      }
-    } catch (err) {
-      console.error(err);
-      setError(err.message || 'Failed to fetch recommendations');
-    } finally {
-      setIsGenerating(false);
-      setLoadingStatus(null);
-    }
+    setIsGenerating(false);
+    setLoadingStatus(null);
+    setError('SAP Datasphere live connection has been removed. Use the SAP CDS Workspace workflow (/api/v1/cds/*).');
   };
 
   const handleUpdateRec = (idx, newRec) => {

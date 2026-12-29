@@ -209,3 +209,27 @@ class CDSLLMDesignRequest(BaseModel):
     user_prompt: str = ""
     actual_records_by_model: Dict[str, List[Dict[str, Any]]] = Field(default_factory=dict)
 
+
+class CDSRecommendFiltersRequest(BaseModel):
+    model_id: str
+    space_id: Optional[str] = None
+    actual_records: List[Dict[str, Any]] = Field(default_factory=list)
+    max_filters: int = Field(default=6, ge=1, le=20)
+
+
+class CDSFilterQueryRequest(BaseModel):
+    model_id: str
+    space_id: Optional[str] = None
+    filters: List[Dict[str, Any]] = Field(default_factory=list)
+    params: Dict[str, Any] = Field(default_factory=dict)
+    top: int = Field(default=100, ge=1, le=200)
+
+
+class CDSValueHelpRequest(BaseModel):
+    model_id: str
+    field_name: str
+    search: str = ""
+    limit: int = Field(default=25, ge=1, le=100)
+    offset: int = Field(default=0, ge=0)
+    params: Dict[str, Any] = Field(default_factory=dict)
+
