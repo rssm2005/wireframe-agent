@@ -32,34 +32,17 @@ test('Negative unfavourable KPIs return red + down', () => {
   assert.equal(semanticTone(-7.5, 'higher'), 'negative');
 });
 
-test('Inverse KPIs separate arrow direction from semantic performance colour', () => {
-  // Increased returns = unfavourable RED (#D14352) with UP arrow (increasing movement)
-  const returnsUp = resolveKpiPerformanceStatus(6.5, 'lower');
-  assert.equal(returnsUp.tone, 'negative');
-  assert.equal(returnsUp.color, '#D14352');
-  assert.equal(returnsUp.direction, 'up');
-  assert.equal(returnsUp.trendDirection, 'increasing');
-  assert.equal(returnsUp.performanceStatus, 'unfavourable');
-
-  // Reduced returns = favourable GREEN (#16865B) with DOWN arrow (decreasing movement)
-  const returnsDown = resolveKpiPerformanceStatus(-6.5, 'lower');
-  assert.equal(returnsDown.tone, 'positive');
-  assert.equal(returnsDown.color, '#16865B');
-  assert.equal(returnsDown.direction, 'down');
-  assert.equal(returnsDown.trendDirection, 'decreasing');
-  assert.equal(returnsDown.performanceStatus, 'favourable');
+test('Returns and costs follow the same colour rule: up is green, down is red', () => {
+  const up = resolveKpiPerformanceStatus(6.5, 'lower');
+  assert.deepEqual([up.tone, up.color, up.direction], ['positive', '#16865B', 'up']);
+  const down = resolveKpiPerformanceStatus(-6.5, 'lower');
+  assert.deepEqual([down.tone, down.color, down.direction], ['negative', '#D14352', 'down']);
 });
 
-test('Neutral, zero, insignificant, missing, and unknown-direction KPIs return muted blue-grey', () => {
+test('Neutral, zero, insignificant, and missing KPIs return muted blue-grey', () => {
   for (const val of [0, 0.0005, -0.0005, null, undefined, '', NaN]) {
     const res = resolveKpiPerformanceStatus(val, 'higher');
     assert.equal(res.tone, 'neutral');
     assert.equal(res.color, '#64748B');
   }
-  const unknown = resolveKpiPerformanceStatus(25.0, 'unknown');
-  assert.equal(unknown.tone, 'neutral');
-  assert.equal(unknown.color, '#64748B');
-  assert.equal(unknown.direction, 'up');
-  assert.equal(unknown.trendDirection, 'increasing');
-  assert.equal(unknown.performanceStatus, 'neutral');
 });

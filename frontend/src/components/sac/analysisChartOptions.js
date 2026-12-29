@@ -70,7 +70,7 @@ export function buildWaterfall(view, { fmt, currency, wide = false, text = 1 }) 
   const { steps, start } = view;
   // Drawn from both ends, so steps below zero work as well.
   const ends = steps.map((s) => (s.kind === 'change' ? [s.from, s.to] : [start, s.to]));
-  const chars = Math.max(8, Math.floor((wide ? 84 : 48) / steps.length));
+  const chars = Math.max(6, Math.floor((wide ? 78 : 38) / steps.length));
   return {
     tooltip: {
       ...tooltipBox,
@@ -121,12 +121,12 @@ export function buildWaterfall(view, { fmt, currency, wide = false, text = 1 }) 
   };
 }
 
-/** Legend for the bridge: what the colours mean for this measure, and where a cut scale starts. */
+/** Legend for the bridge: what the colours mean, and where a cut scale starts. */
 export function bridgeLegend(view, fmt) {
   const has = (status) => view.steps.some((s) => s.kind === 'change' && s.status === status);
   return [
-    ...(has('favorable') ? [{ name: 'Favourable', color: STATUS_COLORS.favorable }] : []),
-    ...(has('unfavorable') ? [{ name: 'Unfavourable', color: STATUS_COLORS.unfavorable }] : []),
+    ...(has('favorable') ? [{ name: 'Increase', color: STATUS_COLORS.favorable }] : []),
+    ...(has('unfavorable') ? [{ name: 'Decrease', color: STATUS_COLORS.unfavorable }] : []),
     ...(view.start > 0 ? [{ name: `Scale from ${num(view.start, fmt)}` }] : []),
   ];
 }

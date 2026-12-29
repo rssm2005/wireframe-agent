@@ -22,35 +22,35 @@ test('2. Revenue -6.5%: unfavourable red, decreasing (down arrow)', () => {
   assert.equal(res.formattedVariance, '-6.5%');
 });
 
-test('3. Returns +6.5%: unfavourable red, increasing (up arrow)', () => {
+test('3. Returns +6.5%: favourable green, increasing (up arrow)', () => {
   const res = getKPIStatus('returns_value', 106.5, 100);
   assert.equal(res.trendDirection, 'increasing');
-  assert.equal(res.performanceStatus, 'unfavourable');
-  assert.equal(res.color, KPI_COLORS.unfavourable);
+  assert.equal(res.performanceStatus, 'favourable');
+  assert.equal(res.color, KPI_COLORS.favourable);
   assert.equal(res.formattedVariance, '+6.5%');
 });
 
-test('4. Returns -6.5%: favourable green, decreasing (down arrow)', () => {
+test('4. Returns -6.5%: unfavourable red, decreasing (down arrow)', () => {
   const res = getKPIStatus('returns_value', 93.5, 100);
   assert.equal(res.trendDirection, 'decreasing');
-  assert.equal(res.performanceStatus, 'favourable');
-  assert.equal(res.color, KPI_COLORS.favourable);
+  assert.equal(res.performanceStatus, 'unfavourable');
+  assert.equal(res.color, KPI_COLORS.unfavourable);
   assert.equal(res.formattedVariance, '-6.5%');
 });
 
-test('5. Cost of Sales +5%: unfavourable red, increasing (up arrow)', () => {
+test('5. Cost of Sales +5%: favourable green, increasing (up arrow)', () => {
   const res = getKPIStatus('cost_of_sales', 105, 100);
   assert.equal(res.trendDirection, 'increasing');
-  assert.equal(res.performanceStatus, 'unfavourable');
-  assert.equal(res.color, KPI_COLORS.unfavourable);
+  assert.equal(res.performanceStatus, 'favourable');
+  assert.equal(res.color, KPI_COLORS.favourable);
   assert.equal(res.formattedVariance, '+5.0%');
 });
 
-test('6. Cost of Sales -5%: favourable green, decreasing (down arrow)', () => {
+test('6. Cost of Sales -5%: unfavourable red, decreasing (down arrow)', () => {
   const res = getKPIStatus('cost_of_sales', 95, 100);
   assert.equal(res.trendDirection, 'decreasing');
-  assert.equal(res.performanceStatus, 'favourable');
-  assert.equal(res.color, KPI_COLORS.favourable);
+  assert.equal(res.performanceStatus, 'unfavourable');
+  assert.equal(res.color, KPI_COLORS.unfavourable);
   assert.equal(res.formattedVariance, '-5.0%');
 });
 
@@ -79,7 +79,7 @@ test('9. Missing comparison baseline: unavailable variance', () => {
   assert.equal(r2.formattedVariance, '');
 });
 
-test('10. Percentage-point KPI: correct pp formatting and inverse semantics', () => {
+test('10. Percentage-point KPI: correct pp formatting and the same colour rule', () => {
   const gmUp = getKPIStatus('gross_margin_pct', 37.5, 36.5);
   assert.equal(gmUp.formattedVariance, '+1.0 pp');
   assert.equal(gmUp.performanceStatus, 'favourable');
@@ -87,13 +87,13 @@ test('10. Percentage-point KPI: correct pp formatting and inverse semantics', ()
 
   const retUp = getKPIStatus('returns_pct', 0.68, 0.65);
   assert.equal(retUp.formattedVariance, '+0.03 pp');
-  assert.equal(retUp.performanceStatus, 'unfavourable');
+  assert.equal(retUp.performanceStatus, 'favourable');
   assert.equal(retUp.trendDirection, 'increasing');
-  assert.equal(retUp.color, KPI_COLORS.unfavourable);
+  assert.equal(retUp.color, KPI_COLORS.favourable);
 
   const retDown = getKPIStatus('returns_pct', 0.62, 0.65);
   assert.equal(retDown.formattedVariance, '-0.03 pp');
-  assert.equal(retDown.performanceStatus, 'favourable');
+  assert.equal(retDown.performanceStatus, 'unfavourable');
   assert.equal(retDown.trendDirection, 'decreasing');
-  assert.equal(retDown.color, KPI_COLORS.favourable);
+  assert.equal(retDown.color, KPI_COLORS.unfavourable);
 });

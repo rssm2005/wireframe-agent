@@ -3,11 +3,11 @@
  *
  * Strictly separates TWO distinct analytical properties:
  * 1. `trendDirection`    — actual direction of movement ('increasing' | 'decreasing' | 'flat' | 'unavailable')
- * 2. `performanceStatus` — business desirability ('favourable' | 'unfavourable' | 'neutral' | 'unavailable')
+ * 2. `performanceStatus` — colour of the movement: up is favourable (green), down is unfavourable (red) ('favourable' | 'unfavourable' | 'neutral' | 'unavailable')
  *
  * Example:
- * - Returns +6.5%: trendDirection = 'increasing' (up arrow),   performanceStatus = 'unfavourable' (red #D04452)
- * - Returns -6.5%: trendDirection = 'decreasing' (down arrow), performanceStatus = 'favourable'   (green #13865C)
+ * - Returns +6.5%: trendDirection = 'increasing' (up arrow),   performanceStatus = 'favourable'   (green #13865C)
+ * - Returns -6.5%: trendDirection = 'decreasing' (down arrow), performanceStatus = 'unfavourable' (red #D04452)
  * - Revenue +6.5%: trendDirection = 'increasing' (up arrow),   performanceStatus = 'favourable'   (green #13865C)
  * - Revenue -6.5%: trendDirection = 'decreasing' (down arrow), performanceStatus = 'unfavourable' (red #D04452)
  */
@@ -121,11 +121,8 @@ export function getKPIStatus(kpiDefinition, currentValue, comparisonValue, { fla
   }
 
   const trendDirection = curr > comp ? 'increasing' : 'decreasing';
-  // The arrow shows the movement; the colour shows whether that movement is good for the business.
-  const direction = def.direction || 'neutral';
-  const performanceStatus = direction === 'neutral'
-    ? 'neutral'
-    : (curr > comp) === (direction === 'higher_is_better') ? 'favourable' : 'unfavourable';
+  // One rule for every KPI: an increase is green, a decrease red.
+  const performanceStatus = curr > comp ? 'favourable' : 'unfavourable';
 
   return {
     trendDirection,

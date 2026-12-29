@@ -766,8 +766,7 @@ const GeneratedDashboardsView = ({
       .find((kw) => kw.source_model_id === sourceId && kw.kpi?.source_measure === field && !kw.kpi.formula)?.kpi;
     const nameOf = (field) => kpiOn(field)?.kpi_name || businessLabel(field, fields[field]);
     const measLabel = nameOf(meas);
-    const kpiDir = kpiOn(meas)?.intelligence_decision?.business_direction;
-    const growthOptions = { direction: kpiDir && kpiDir !== 'unclassified' ? kpiDir : null, isPercentMetric: fmt.kind === 'percent' };
+    const growthOptions = { isPercentMetric: fmt.kind === 'percent' };
     const view = aggregate && buildChartView({
       split, dimension: dim, aggregate, name: measLabel, growthOptions, rank: ov.rankMode || 'all', limit: ['scatterplot', 'bubble'].includes(type) ? 12 : 5,
     });
@@ -799,7 +798,7 @@ const GeneratedDashboardsView = ({
       const [colDim, rowDim] = timeGrain(dim2, rows[0]?.[dim2]) && !view.grain ? [dim2, dim] : [dim, dim2];
       extra = { ...buildMatrixView({ ...shape, rowDim, colDim, maxCols: wide ? 6 : 4 }), colDim };
     } else if (kind === 'waterfall') {
-      extra = buildBridgeView({ ...shape, dimension: dim, name: measLabel, growthOptions, limit: wide ? 6 : 3 });
+      extra = buildBridgeView({ ...shape, dimension: dim, limit: wide ? 6 : 3 });
     } else if (kind === 'stacked') {
       extra = buildStackView({ ...shape, dimension: dim, stackBy: dim2, limit: 6, parts: wide ? 5 : 3 });
       const names = extra.series.map((x) => x.name);
@@ -1176,7 +1175,6 @@ const GeneratedDashboardsView = ({
       name: k.kpi_name,
       split,
       evalFn: (set) => evalKpiValue(set, k, mObj),
-      direction: llmDir,
       isPercentMetric: isPct,
     });
     const hasValue = value !== null && value !== undefined;
@@ -1511,7 +1509,6 @@ const GeneratedDashboardsView = ({
                         comparison={priorText}
                         delta={change.label}
                         growthArrow={arrow}
-                        tooltip={change.status === 'unfavorable' && change.pct > 0 ? `${k.kpi_name} went up by ${change.label.replace('+', '')}. Red, because a lower value is better here.` : ''}
                         tone={change.status === 'favorable' ? 'positive' : change.status === 'unfavorable' ? 'negative' : 'neutral'}
                         unavailable={displayVal === null}
                         unavailableHint={unavailableHint}

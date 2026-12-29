@@ -237,7 +237,7 @@ def _heatmap(slide, tile: ChartTile, x, y, w, h):
 
     put(0, 0, "", GREY, WHITE, PP_ALIGN.LEFT)
     for c, name in enumerate(tile.categories):
-        put(0, c + 1, "\n".join(textwrap.wrap(name, max(4, int(cell_width * 14)), max_lines=2, placeholder="…")), GREY, WHITE, PP_ALIGN.CENTER)
+        put(0, c + 1, " ".join(textwrap.wrap(name, max(4, int(cell_width * 14)), max_lines=2, placeholder="…")), GREY, WHITE, PP_ALIGN.CENTER)
     for r, cells in enumerate(tile.cells):
         put(r + 1, 0, _short(tile.series[r].name if r < len(tile.series) else "", name_width - 0.06, 8), DARK, WHITE, PP_ALIGN.LEFT)
         for c, cell in enumerate((cells + [Cell()] * cols)[:cols]):

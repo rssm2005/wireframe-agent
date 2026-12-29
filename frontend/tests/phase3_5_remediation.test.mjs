@@ -18,14 +18,14 @@ assert.equal(revDown.status, 'unfavorable');
 assert.equal(revDown.directionalIndicator, 'down');
 assert.equal(revDown.label, '-20.0%');
 
-// 2. Cost (lower_is_better) — numerical UP is unfavorable (red), DOWN is favorable (green)
+// 2. Cost follows the same rule: up is green, down is red
 const costUp = evaluateComparison('Total Cost Amount', 120, 100);
-assert.equal(costUp.status, 'unfavorable');
+assert.equal(costUp.status, 'favorable');
 assert.equal(costUp.directionalIndicator, 'up');
 assert.equal(costUp.label, '+20.0%');
 
 const costDown = evaluateComparison('Total Cost Amount', 85, 100);
-assert.equal(costDown.status, 'favorable');
+assert.equal(costDown.status, 'unfavorable');
 assert.equal(costDown.directionalIndicator, 'down');
 assert.equal(costDown.label, '-15.0%');
 
@@ -49,7 +49,7 @@ assert.equal(flat.directionalIndicator, 'flat');
 assert.equal(flat.label, '0.0%');
 
 const unknownUp = evaluateComparison('Custom Metric XYZ', 110, 100);
-assert.equal(unknownUp.status, 'neutral');
+assert.equal(unknownUp.status, 'favorable');
 assert.equal(unknownUp.directionalIndicator, 'up');
 
 // 5. Missing historical data & zero baseline

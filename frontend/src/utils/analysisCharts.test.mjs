@@ -13,7 +13,7 @@ const split = { current, prior, cyLabel: 'CY 2026', pyLabel: 'PY 2025' };
 const aggregate = (rows) => rows.reduce((a, r) => a + r.amount, 0);
 
 test('the bridge leads from the prior year total to the current one', () => {
-  const { steps, hasPrior } = buildBridgeView({ split, dimension: 'region', aggregate, name: 'Net Sales' });
+  const { steps, hasPrior } = buildBridgeView({ split, dimension: 'region', aggregate });
   assert.ok(hasPrior);
   assert.deepEqual([steps[0].to, steps.at(-1).to], [170, 220]);
   const changes = steps.slice(1, -1);
@@ -25,15 +25,14 @@ test('the bridge leads from the prior year total to the current one', () => {
 });
 
 test('small members of the bridge are summed up, so it still adds up', () => {
-  const { steps } = buildBridgeView({ split, dimension: 'region', aggregate, name: 'Net Sales', limit: 2 });
+  const { steps } = buildBridgeView({ split, dimension: 'region', aggregate, limit: 2 });
   assert.equal(steps.at(-2).label, 'Other (2)');
   assert.equal(steps.at(-2).to, 220);
 });
 
-test('rising costs are unfavourable in the bridge, rising sales are not', () => {
-  const status = (name) => buildBridgeView({ split, dimension: 'region', aggregate, name }).steps.find((s) => s.label === 'North').status;
-  assert.equal(status('Net Sales'), 'favorable');
-  assert.equal(status('Cost of Goods Sold'), 'unfavorable');
+test('steps up are green and steps down are red in the bridge', () => {
+  const { steps } = buildBridgeView({ split, dimension: 'region', aggregate });
+  steps.filter((s) => s.kind === 'change').forEach((s) => assert.equal(s.status, s.change > 0 ? 'favorable' : 'unfavorable'));
   assert.notEqual(bridgeColor({ kind: 'change', change: 1, status: 'favorable' }), bridgeColor({ kind: 'change', change: 1, status: 'unfavorable' }));
 });
 
@@ -60,7 +59,7 @@ test('stack parts add up to the column, small ones go to Other', () => {
 
 test('the waterfall axis starts where the note says', () => {
   const big = { ...split, current: [row('2026', '202601', 'A', 'x', 1030)], prior: [row('2025', '202501', 'A', 'x', 1000)] };
-  const view = buildBridgeView({ split: big, dimension: 'region', aggregate, name: 'Net Sales' });
+  const view = buildBridgeView({ split: big, dimension: 'region', aggregate });
   assert.ok(view.start > 0 && view.start < 1000);
   assert.equal(buildWaterfall(view, {}).yAxis.min, view.start);
   assert.equal(achieved(50, 200), '25.0%');

@@ -7,11 +7,11 @@ import { buildKpiView, growth } from '../src/utils/dashboardViewModel.js';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-// 1. Total Returns Value CY 1107.03M vs PY 340.63M must be +225.0% (unfavorable), NEVER 0.0%
+// 1. Total Returns Value CY 1107.03M vs PY 340.63M must be +225.0% (green, as every increase), NEVER 0.0%
 const returnsGrowth = growth('Total Returns Value', 1107.03, 340.63);
 assert.equal(returnsGrowth.label, '+225.0%');
 assert.equal(returnsGrowth.pct, 225);
-assert.equal(returnsGrowth.status, 'unfavorable');
+assert.equal(returnsGrowth.status, 'favorable');
 
 // 2. Gross Margin Percentage uses percentage points (pp)
 const gmPp = buildKpiView({
@@ -24,15 +24,14 @@ assert.equal(gmPp.growth.label, '-0.1 pp');
 assert.equal(gmPp.growth.unit, 'pp');
 assert.equal(gmPp.growth.status, 'unfavorable');
 
-// 3. Explicit direction override honored
+// 3. A decrease is red for every measure
 const costDown = buildKpiView({
   name: 'Custom Operating Metric',
   split: { current: [{ v: 80 }], prior: [{ v: 100 }] },
   evalFn: (rows) => rows[0]?.v ?? null,
-  direction: 'lower_is_better',
 });
 assert.equal(costDown.growth.label, '-20.0%');
-assert.equal(costDown.growth.status, 'favorable');
+assert.equal(costDown.growth.status, 'unfavorable');
 
 // 4. Zero growth and missing PY
 assert.equal(growth('Total Returns Value', 100, 100).label, '0.0%');

@@ -140,10 +140,10 @@ export function growth(name, current, prior, options = {}) {
     : { pct: null, label: '', status: 'unavailable', color: null, unit: options.isPercentMetric ? 'pp' : '%' };
 }
 
-export function buildKpiView({ name, split, evalFn, direction = null, isPercentMetric = false }) {
+export function buildKpiView({ name, split, evalFn, isPercentMetric = false }) {
   const value = evalFn(split.current);
   const prior = split.prior.length ? evalFn(split.prior) : null;
-  return { value, prior, growth: growth(name, value, prior, { direction, isPercentMetric }) };
+  return { value, prior, growth: growth(name, value, prior, { isPercentMetric }) };
 }
 
 const round = (v) => (v === null || v === undefined || !Number.isFinite(v) ? null : Number(v.toFixed(2)));
@@ -282,7 +282,7 @@ export function buildStackView({ split, dimension, stackBy, aggregate, limit = 6
  * Bridge from the prior year total to the current one: which members added and which took away.
  * Without a prior year the members build up the total. Each step runs `from` -> `to`.
  */
-export function buildBridgeView({ split, dimension, aggregate, limit = 5, name = '', growthOptions = {} }) {
+export function buildBridgeView({ split, dimension, aggregate, limit = 5 }) {
   const all = buildChartView({ split, dimension, aggregate, limit: Infinity });
   const items = all.labels.map((label, i) => ({
     label, raw: all.rawValues[i], change: (all.current[i] ?? 0) - (all.hasPrior ? all.prior[i] ?? 0 : 0),
@@ -297,8 +297,7 @@ export function buildBridgeView({ split, dimension, aggregate, limit = 5, name =
   let level = all.hasPrior ? sum(all.prior) : 0;
   const steps = all.hasPrior ? [{ label: split.pyLabel, kind: 'prior', from: 0, to: round(level), raw: [] }] : [];
   shown.forEach(({ label, raw, change }) => {
-    // Whether more is good depends on the measure: rising costs are not favourable.
-    const { status } = growth(name, level + change, level, growthOptions);
+    const status = round(change) > 0 ? 'favorable' : round(change) < 0 ? 'unfavorable' : 'neutral';
     steps.push({ label, kind: 'change', from: round(level), to: round(level + change), change: round(change), status, raw });
     level += change;
   });

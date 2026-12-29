@@ -234,14 +234,6 @@ const KPIEditorDrawer = ({
                 <option value="Percentage-Point Change">Percentage-Point Change (pp)</option>
               </select>
             </label>
-            <label>
-              <strong>Trend Interpretation</strong>
-              <select className="demo-search" style={{ width: '100%', marginTop: '4px' }} value={form.trend_direction} onChange={(e) => setForm({ ...form, trend_direction: e.target.value })}>
-                <option value="higher_is_better">Higher is Favourable (Green ↑)</option>
-                <option value="lower_is_better">Lower is Favourable (Green ↓)</option>
-                <option value="neutral">Neutral (Grey)</option>
-              </select>
-            </label>
           </div>
 
           <label>
