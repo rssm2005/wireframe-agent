@@ -182,6 +182,8 @@ export function buildChartView({ split, dimension, aggregate, limit = 8, rank = 
   const cell = (map, key) => (map.has(key) ? round(aggregate(map.get(key))) : null);
 
   let keys = Array.from(new Set([...cur.keys(), ...pri.keys()]));
+  // A category without any result, such as a ratio over nothing, would only be an empty row.
+  if (!grain) keys = keys.filter((k) => cell(cur, k) !== null || cell(pri, k) !== null);
   const total = keys.length;
   if (grain === 'month') {
     keys.sort((a, b) => a - b);

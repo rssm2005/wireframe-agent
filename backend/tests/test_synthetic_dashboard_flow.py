@@ -179,6 +179,8 @@ def test_export_draws_native_charts(kind, style):
     charts = [s.chart for s in slide.shapes if s.has_chart]
     assert len(charts) == 1
     assert sum(len(p.series) for p in charts[0].plots) == (1 if kind == "donut" else 2)
+    if kind != "donut" and style != "line":
+        assert charts[0].value_axis.minimum_scale == 0, "bars start at zero"
 
 
 def test_export_shows_a_message_for_a_chart_without_data():

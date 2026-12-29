@@ -244,6 +244,8 @@ def _chart(slide, tile: ChartTile, x, y, w, h):
         chart.category_axis.tick_labels.font.size = Pt(6.5)
     fmt = _number_format(series)
     _plain_axis(chart, fmt, visible=tile.kind != "ranked")
+    if not line_all and min(points) >= 0:
+        chart.value_axis.minimum_scale = 0  # PowerPoint starts bars of similar size near their value
     chart.category_axis.tick_label_position = TICK.LOW  # below the plot, also with negative values
 
     colors = {s.name: c for s, c in zip(tile.series, (BLUE, LIGHT, NAVY, ORANGE))}

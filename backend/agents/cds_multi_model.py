@@ -195,7 +195,9 @@ class ChartRecommendationService:
         if not meas_candidates:
             return []
 
-        meas_map = {m.technical_name: m for m in model.measures if not m.is_hidden}
+        # Only measures the dashboard can calculate are offered to the LLM or accepted from it.
+        chartable = [m for m in model.measures if not m.is_hidden and (m.calculation or {}).get("mode") != "NONE"]
+        meas_map = {m.technical_name: m for m in chartable}
         dim_map = {d.technical_name: d for d in [*model.time_dimensions, *model.dimensions] if not d.is_hidden}
 
         def _is_meaningless_chart_dim(d_obj) -> bool:
@@ -247,10 +249,10 @@ class ChartRecommendationService:
                         "data_type": m.data_type,
                         "semantic_type": m.semantic_type,
                         "additivity": m.additivity.value if m.additivity else "undetermined",
-                        "aggregation": m.aggregation or "SUM",
+                        "aggregation": (m.calculation or {}).get("mode") or m.aggregation or "SUM",
                         "currency_or_unit": m.currency_field or m.unit_field or m.unit,
                     }
-                    for m in model.measures if not m.is_hidden
+                    for m in chartable
                 ],
                 "dimensions": [
                     {
@@ -413,14 +415,14 @@ class ChartRecommendationService:
                         rejected_reasons.append({"title": cand_label, "reason": f"meaningless_chart_dimension:{primary_d_obj.technical_name}"})
                         continue
                     m_obj = meas_map[m_id]
-                    agg = str(item.get("aggregation") or m_obj.aggregation or "SUM").upper()
+                    agg = self._chart_aggregation(m_obj, item.get("aggregation"))
                     sem_err = self._check_measure_semantic_validity(m_obj, agg, model)
                     if sem_err is not None:
                         rejected_reasons.append({"title": cand_label, "reason": sem_err})
                         continue
                     if sec_id:
                         sec_obj = meas_map[sec_id]
-                        sec_agg = str(sec_obj.aggregation or "SUM").upper()
+                        sec_agg = self._chart_aggregation(sec_obj, None)
                         sec_sem_err = self._check_measure_semantic_validity(sec_obj, sec_agg, model)
                         if sec_sem_err is not None:
                             rejected_reasons.append({"title": cand_label, "reason": f"secondary_{sec_sem_err}"})
@@ -632,14 +634,14 @@ class ChartRecommendationService:
                             rejected_reasons.append({"title": cand_label, "reason": "continuation_donut_on_time_dimension"})
                             continue
                         m_obj = meas_map[m_id]
-                        agg = str(item.get("aggregation") or m_obj.aggregation or "SUM").upper()
+                        agg = self._chart_aggregation(m_obj, item.get("aggregation"))
                         sem_err = self._check_measure_semantic_validity(m_obj, agg, model)
                         if sem_err is not None:
                             rejected_reasons.append({"title": cand_label, "reason": f"continuation_{sem_err}"})
                             continue
                         if sec_id:
                             sec_obj = meas_map[sec_id]
-                            sec_agg = str(sec_obj.aggregation or "SUM").upper()
+                            sec_agg = self._chart_aggregation(sec_obj, None)
                             sec_sem_err = self._check_measure_semantic_validity(sec_obj, sec_agg, model)
                             if sec_sem_err is not None:
                                 rejected_reasons.append({"title": cand_label, "reason": f"continuation_secondary_{sec_sem_err}"})
@@ -915,6 +917,14 @@ class ChartRecommendationService:
         return out
 
     @staticmethod
+    def _chart_aggregation(m_obj, suggested: Any) -> str:
+        """The measure's own calculation; the LLM may only choose to count instead."""
+        suggested = str(suggested or "").strip().upper()
+        if suggested in ("COUNT", "COUNT_DISTINCT"):
+            return suggested
+        return (m_obj.calculation or {}).get("mode") or suggested or str(m_obj.aggregation or "SUM").upper()
+
+    @staticmethod
     def _check_measure_semantic_validity(m_obj, agg: str, model: ClassifiedModel) -> Optional[str]:
         """
         Reject unverified non-additive, percentage/ratio, and DSO/duration-ratio measures
@@ -926,6 +936,8 @@ class ChartRecommendationService:
         from agents.calculated_measures import is_currency_field_metadata, is_percentage_field_metadata
 
         m_id = m_obj.technical_name
+        if m_obj.calculation:
+            return f"no_verified_calculation:{m_id}" if m_obj.calculation["mode"] == "NONE" else None
         eff_agg = (agg or "").strip().upper()
         meta_agg = str(m_obj.aggregation or "").strip().upper()
         anns = m_obj.annotations or {}

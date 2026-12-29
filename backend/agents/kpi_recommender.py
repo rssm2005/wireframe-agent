@@ -353,6 +353,9 @@ def _validate_kpi_candidate(
     formula: Optional[str] = str(formula_raw).strip() if formula_raw not in (None, "", "null", "None", "N/A") else None
     is_derived = False
     is_pct_formula = False
+    if not formula:
+        # A ratio is calculated from its own numerator and denominator, not from its record values.
+        formula = (measure_obj.calculation or {}).get("formula")
 
     if formula:
         identifiers = _extract_formula_identifiers(formula)
@@ -446,6 +449,10 @@ def _validate_kpi_candidate(
         status = "repaired"
 
     agg = str(raw.get("aggregation") or measure_obj.aggregation or ("FORMULA" if is_derived else "SUM")).upper()
+    if is_derived and formula == (measure_obj.calculation or {}).get("formula"):
+        agg = "FORMULA"
+    elif not is_derived and (measure_obj.calculation or {}).get("mode") == "NONE" and agg != "COUNT_DISTINCT":
+        return None, f"Candidate '{kpi_name}': '{resolved_primary}' is a ratio or average and the CDS view does not say how to calculate it."
     if agg not in {"SUM", "AVG", "MIN", "MAX", "LAST", "FIRST", "COUNT", "COUNT_DISTINCT", "FORMULA"}:
         agg = measure_obj.aggregation or ("FORMULA" if is_derived else "SUM")
 

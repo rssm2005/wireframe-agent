@@ -48,6 +48,48 @@ function splitCamel(str) {
   return String(str || '').replace(/([a-z0-9])([A-Z])/g, '$1 $2').toLowerCase();
 }
 
+/** Evaluates a formula such as "SUM(A) / SUM(B) * 100" over the records; null when it has no result. */
+export function evaluateFormula(rows, formula) {
+  const tokens = String(formula || '').match(/\d+(?:\.\d+)?|\w+|[-+*/()]/g) || [];
+  let at = 0;
+  const aggregated = (fn, field) => {
+    if (fn === 'COUNT_DISTINCT') return countDistinctValid(rows, field);
+    const vals = (rows || []).map((r) => toFiniteNumber(r?.[field])).filter((v) => v !== null);
+    if (!vals.length) return NaN;
+    if (fn === 'COUNT') return vals.length;
+    if (fn === 'MIN') return Math.min(...vals);
+    if (fn === 'MAX') return Math.max(...vals);
+    const total = vals.reduce((a, b) => a + b, 0);
+    return fn === 'AVG' ? total / vals.length : total;
+  };
+  const factor = () => {
+    const t = tokens[at++];
+    if (t === '-') return -factor();
+    if (t === '(') {
+      const v = sum();
+      at += 1; // ")"
+      return v;
+    }
+    if (/^\d/.test(t)) return Number(t);
+    if (tokens[at] !== '(') return aggregated('SUM', t);
+    const field = tokens[at + 1];
+    at += 3; // "(", field, ")"
+    return aggregated(String(t).toUpperCase(), field);
+  };
+  const product = () => {
+    let v = factor();
+    while (tokens[at] === '*' || tokens[at] === '/') v = tokens[at++] === '*' ? v * factor() : v / factor();
+    return v;
+  };
+  const sum = () => {
+    let v = product();
+    while (tokens[at] === '+' || tokens[at] === '-') v = tokens[at++] === '+' ? v + product() : v - product();
+    return v;
+  };
+  const value = tokens.length ? sum() : NaN;
+  return Number.isFinite(value) ? value : null;
+}
+
 export function isNonAdditiveMetric(fieldName, fieldMeta = null, kpiMeta = null) {
   if (fieldMeta?.additivity === 'non_additive') return true;
   const semType = String(fieldMeta?.semantic_type || '').toLowerCase();
@@ -117,6 +159,14 @@ export function evaluateKpiWithStatus(rows, kpi, fieldMeta = null) {
   const field = kpi.source_measure;
   const formulaStr = String(fr?.formula || kpi.formula || '').trim();
   const fNoSpace = formulaStr.replace(/\s+/g, '');
+
+  // The measure's own formula, decided by the backend from the CDS metadata.
+  if (formulaStr && formulaStr === fieldMeta?.calculation?.formula) {
+    const value = evaluateFormula(rows, formulaStr);
+    return value === null
+      ? { value, status: 'zero_denominator', aggregationUsed: 'FORMULA', reason: 'The formula has no result for these records' }
+      : { value, status: 'verified_ratio', aggregationUsed: 'FORMULA', reason: 'Calculated with the formula of the measure' };
+  }
 
   // 2. Aggregated numerator / denominator formula (HIGHEST mathematical priority for ratios)
   const explicitNum = fr?.numerator_field || kpi.numerator_field || fieldMeta?.numerator_field || null;
@@ -257,6 +307,7 @@ export function evaluateKpiWithStatus(rows, kpi, fieldMeta = null) {
     const explicitlyDocumentedAvg = (
       (kpiAggDoc === 'AVG' && !isDso)
       || (metaAggDoc === 'AVG' && !isDso)
+      || fieldMeta?.calculation?.mode === 'AVG'
       || (isDso && kpiAggDoc === 'AVG' && (kpi.aggregation_verified === true || declaresAverage(fieldMeta)))
     );
     if (explicitlyDocumentedAvg) {
@@ -310,6 +361,14 @@ export function resolveChartSeriesAggregation(fieldName, fieldMeta = null, chart
 
   if (chartAgg === 'COUNT' || chartAgg === 'COUNT_DISTINCT') {
     return { mode: chartAgg, reason: 'Explicit count aggregation' };
+  }
+
+  // The backend decides this once per field and recommends only charts that can be calculated.
+  const calc = fieldMeta?.calculation;
+  if (calc?.mode) {
+    return calc.mode === 'NONE'
+      ? { mode: 'UNVERIFIED', reason: `${fieldMeta.label || fieldName} is a ratio or an average, and the data model does not say how to calculate it. Please choose another measure.` }
+      : { ...calc, reason: 'Calculation defined by the CDS metadata' };
   }
 
   const nonAdditive = isNonAdditiveMetric(fieldName, fieldMeta, chartMeta);

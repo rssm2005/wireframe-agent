@@ -30,6 +30,7 @@ import { groupAnalyticalChartsByStoryLayer, supportingColumns } from '../../util
 import {
   evaluateKpiWithStatus,
   evalKpiValue,
+  evaluateFormula,
   resolveChartSeriesAggregation,
 } from '../../utils/kpiEvaluation';
 import {
@@ -665,7 +666,7 @@ const GeneratedDashboardsView = ({
     const dId = activeDash.dashboard_id;
     const srcId = activeDash.source_models?.[0] || addedModelIds[0] || '';
     const cm = getAnalysisForModel(srcId)?.classified_model;
-    const firstMeas = (cm?.measures || []).find((m) => !m.is_hidden)?.technical_name || '';
+    const firstMeas = (cm?.measures || []).find((m) => !m.is_hidden && m.calculation?.mode !== 'NONE')?.technical_name || '';
     const firstDim = visibleDimensions(cm)[0]?.technical_name || '';
     const newId = `custom_widget_${Date.now()}`;
     const newWidget = {
@@ -735,8 +736,9 @@ const GeneratedDashboardsView = ({
     }
 
     const aggregateBy = (field) => {
-      const { mode } = resolveChartSeriesAggregation(field, fields[field], ch);
+      const { mode, formula } = resolveChartSeriesAggregation(field, fields[field], ch);
       if (mode === 'UNVERIFIED') return null;
+      if (mode === 'FORMULA') return (b) => evaluateFormula(b, formula);
       if (mode === 'AVG') return (b) => avgField(b, field);
       if (mode === 'COUNT') return (b) => b.length;
       if (mode === 'COUNT_DISTINCT') return (b) => countDistinct(b, field);
@@ -745,7 +747,12 @@ const GeneratedDashboardsView = ({
     const aggregate = aggregateBy(meas);
     const secMeas = ch.secondary_measure && ch.secondary_measure !== meas && aggregateBy(ch.secondary_measure) ? ch.secondary_measure : null;
     const type = ch.chart_type || 'bar_column';
-    const fmt = resolveMeasureFormatSpec(meas, fields[meas], ch, currencyCode);
+    const formatOf = (field) => resolveMeasureFormatSpec(
+      field, fields[field], /\*\s*100\b/.test(fields[field]?.calculation?.formula || '') ? { ...ch, format_hint: 'percent' } : ch, currencyCode,
+    );
+    const fmt = formatOf(meas);
+    // Only totals can be shown as shares of a whole or stacked on each other.
+    const isTotal = (field) => ['SUM', 'COUNT'].includes(resolveChartSeriesAggregation(field, fields[field], ch).mode);
     // A measure that is also a KPI keeps the KPI's name and its view on whether a rise is good.
     const kpiOn = (field) => (activeDash.kpi_widgets || [])
       .find((kw) => kw.source_model_id === sourceId && kw.kpi?.source_measure === field && !kw.kpi.formula)?.kpi;
@@ -763,7 +770,7 @@ const GeneratedDashboardsView = ({
     else if (['line', 'area', 'time_series', 'combination_column_line'].includes(type) && view.grain) kind = 'trend';
     else if (['donut', 'pie'].includes(type)) {
       // Shares need non-negative parts, so returns that push a slice below zero are drawn as bars.
-      kind = split.current.length && view.current.every((v) => (v ?? 0) >= 0) ? 'donut' : 'ranked';
+      kind = isTotal(meas) && split.current.length && view.current.every((v) => (v ?? 0) >= 0) ? 'donut' : 'ranked';
     } else if (['bar_column', 'horizontal_bar', 'time_series', 'line', 'area', 'combination_column_line'].includes(type) && !secMeas) {
       if (view.grain) kind = 'trend';
       else kind = slot === 'primary' || type === 'horizontal_bar' || !fitsUnderColumns(view.labels, slot === 'primary') ? 'ranked' : 'columns';
@@ -777,7 +784,7 @@ const GeneratedDashboardsView = ({
       second = {
         name: nameOf(secMeas),
         values: view.labels.map((l) => at.get(l) ?? null),
-        fmt: resolveMeasureFormatSpec(secMeas, fields[secMeas], ch, currencyCode),
+        fmt: formatOf(secMeas),
       };
     }
     // Only zeros here: say so instead of drawing an empty axis.
@@ -786,7 +793,7 @@ const GeneratedDashboardsView = ({
       return { ...base, kind: 'empty', message: `${measLabel} is zero in all records shown` };
     }
     // How a second measure is drawn: as a line, as columns beside the first, or stacked on it.
-    const pair = type === 'stacked_bar_column' ? 'stack' : /combination|line|area/.test(type) || !sameUnit(fmt, second?.fmt) ? 'line' : 'side';
+    const pair = type === 'stacked_bar_column' && isTotal(meas) && isTotal(secMeas) ? 'stack' : /combination|line|area/.test(type) || !sameUnit(fmt, second?.fmt) ? 'line' : 'side';
     const style = type === 'line' || type === 'area' ? 'line' : type === 'bar_column' ? 'column' : 'column_line';
 
     // The header already names the dashboard currency.
@@ -1250,7 +1257,12 @@ const GeneratedDashboardsView = ({
     };
   };
 
-  const layers = groupAnalyticalChartsByStoryLayer(visibleCharts, {
+  // Customers never see a chart that has no calculation; Edit Mode shows it with the reason.
+  const canCalculate = (cw) => {
+    const { ch, fields, meas } = buildChartModel(cw);
+    return ch.chart_type === 'table' || !fields[meas] || resolveChartSeriesAggregation(meas, fields[meas], ch).mode !== 'UNVERIFIED';
+  };
+  const layers = groupAnalyticalChartsByStoryLayer(isEditMode ? visibleCharts : visibleCharts.filter(canCalculate), {
     getChartType: (cw) => localChartOverrides[cw.widget_id]?.chart_type ?? cw.chart?.chart_type ?? '',
     getStoryLayer: (cw) => localChartOverrides[cw.widget_id]?.story_layer ?? cw.chart?.story_layer ?? null,
   });
@@ -1670,7 +1682,7 @@ const GeneratedDashboardsView = ({
         const d = editingChart.draft;
         const srcAnalysis = getAnalysisForModel(d.source_model_id);
         const srcModel = srcAnalysis?.classified_model;
-        const srcMeasures = (srcModel?.measures || []).filter((m) => !m.is_hidden);
+        const srcMeasures = (srcModel?.measures || []).filter((m) => !m.is_hidden && m.calculation?.mode !== 'NONE');
         const srcDims = visibleDimensions(srcModel);
         const updateDraft = (patch) => setEditingChart((prev) => ({ ...prev, draft: { ...prev.draft, ...patch } }));
 
@@ -1859,7 +1871,7 @@ const GeneratedDashboardsView = ({
                       onChange={(e) => {
                         const nextSrc = e.target.value;
                         const nextCm = getAnalysisForModel(nextSrc)?.classified_model;
-                        const nextMeas = (nextCm?.measures || []).filter((m) => !m.is_hidden);
+                        const nextMeas = (nextCm?.measures || []).filter((m) => !m.is_hidden && m.calculation?.mode !== 'NONE');
                         const nextDims = visibleDimensions(nextCm);
                         updateDraft({
                           source_model_id: nextSrc,

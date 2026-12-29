@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  evaluateFormula,
   evaluateKpiWithStatus,
   evalKpiValue,
   resolveChartSeriesAggregation,
@@ -209,4 +210,16 @@ test('9. Formula resolution nested metadata propagates into frontend evaluation'
   assert.equal(unv.status, 'unverified');
   assert.equal(unv.value, null);
   assert.match(unv.reason, /reporting period/i);
+});
+
+test('Formulas from the CDS view are calculated from totals, for charts and KPIs alike', () => {
+  const rows = [{ A: 10, B: 100 }, { A: '30', B: 60 }];
+  assert.equal(evaluateFormula(rows, 'SUM(A) / SUM(B) * 100'), 25);
+  assert.equal(evaluateFormula(rows, '( ( SUM(A) ) - 2 * SUM(B) ) / -COUNT(A)'), 140);
+  assert.equal(evaluateFormula(rows, 'SUM(A) / SUM(Missing)'), null);
+  assert.equal(evaluateFormula([{ A: 1, B: 0 }], 'SUM(A) / SUM(B)'), null);
+  const dso = { semantic_type: 'duration', additivity: 'undetermined', calculation: { mode: 'FORMULA', formula: 'SUM(A) / SUM(B) * 365' } };
+  assert.equal(resolveChartSeriesAggregation('DaysSalesOutstanding', dso, { aggregation: 'SUM' }).mode, 'FORMULA');
+  const kpi = { kpi_name: 'DSO', source_measure: 'DaysSalesOutstanding', source_measures: ['DaysSalesOutstanding', 'A', 'B'], formula: dso.calculation.formula };
+  assert.equal(evaluateKpiWithStatus(rows, kpi, dso).value, 91.25);
 });

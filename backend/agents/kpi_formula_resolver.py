@@ -309,8 +309,10 @@ def resolve_kpi_formula(
         output_unit=unit or (field.unit if field else None),
     )
 
-    # 1. DSO / DPO / DIO — strict period-grounded resolution (never assume 90 days)
-    if _is_dso_like(kpi_name, field):
+    # 1. DSO / DPO / DIO — strict period-grounded resolution (never assume 90 days),
+    #    unless the CDS view itself defines the formula.
+    own_formula = (field.calculation or {}).get("formula") if field else None
+    if _is_dso_like(kpi_name, field) and not (formula and formula == own_formula):
         return _resolve_dso_formula(kpi_name, field, model, agg_u, reporting_period_days)
 
     # 2. Explicit formula provided -> validate syntax, fields, currency/unit compatibility

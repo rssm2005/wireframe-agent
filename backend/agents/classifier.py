@@ -78,6 +78,8 @@ class ClassifiedField(BaseModel):
     kpi_suitability_reason: str = ""
     kpi_caveats: List[str] = Field(default_factory=list)
     evidence: List[str] = Field(default_factory=list)
+    # How a measure is combined over several records, see agents/measure_calculation.py.
+    calculation: Optional[Dict[str, Any]] = None
 
 
 class ClassificationSummary(BaseModel):
@@ -653,7 +655,7 @@ def classify_model(extracted: ExtractedModelMetadata) -> ClassifiedModel:
         has_relationships=len(extracted.relationships) > 0,
     )
 
-    return ClassifiedModel(
+    model = ClassifiedModel(
         model_id=extracted.model_id,
         space_id=extracted.space_id,
         display_name=extracted.display_name,
@@ -670,3 +672,7 @@ def classify_model(extracted: ExtractedModelMetadata) -> ClassifiedModel:
         summary=summary,
         classification_notes=notes,
     )
+    from agents.measure_calculation import set_measure_calculations  # imports this module
+
+    set_measure_calculations(model)
+    return model
