@@ -189,6 +189,17 @@ export function evaluateKpiWithStatus(rows, kpi, fieldMeta = null) {
     return { value: (s1 / s2) * mult, status: 'verified_ratio', aggregationUsed: 'FORMULA', reason: 'Calculated post-aggregation ratio formula' };
   }
 
+  // Difference formula: SUM(A) - SUM(B), e.g. Gross Margin
+  const diff = /^SUM\((\w+)\)-SUM\((\w+)\)$/i.exec(fNoSpace);
+  if (diff) {
+    const a = sumValid(rows, diff[1]);
+    const b = sumValid(rows, diff[2]);
+    if (a.count === 0 || b.count === 0) {
+      return { value: null, status: 'missing_data', aggregationUsed: 'FORMULA', reason: 'Formula inputs have no valid numeric values' };
+    }
+    return { value: a.sum - b.sum, status: 'valid', aggregationUsed: 'FORMULA', reason: 'Difference of two summed measures' };
+  }
+
   // Direct COUNT / COUNT_DISTINCT
   if (agg === 'COUNT') {
     return { value: rows.length, status: 'valid', aggregationUsed: 'COUNT', reason: 'Row count' };

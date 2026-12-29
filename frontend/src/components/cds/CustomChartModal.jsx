@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { X, BarChart3, CheckCircle2, AlertTriangle } from 'lucide-react';
 import axios from 'axios';
+import { visibleDimensions } from '../../utils/dashboardViewModel';
 
 const SAC_CHART_TYPES = [
   { id: 'bar_column', label: 'Bar / Column (SAC Native)' },
@@ -16,7 +17,7 @@ const SAC_CHART_TYPES = [
 
 const CustomChartModal = ({ open, classifiedModel, apiBase = '', onCreate, onClose }) => {
   const measures = (classifiedModel?.measures || []).filter((m) => !m.is_hidden);
-  const dimensions = (classifiedModel?.time_dimensions || []).concat(classifiedModel?.dimensions || []).filter((d) => !d.is_hidden);
+  const dimensions = visibleDimensions(classifiedModel);
 
   const [form, setForm] = useState(() => ({
     title: '',

@@ -3,6 +3,8 @@ import {
   Sparkles, BarChart3, Filter, Plus, CheckSquare, Square, Pencil, Trash2, ArrowUp, ArrowDown, Loader2, LayoutDashboard, X,
 } from 'lucide-react';
 import { groupAnalyticalChartsByStoryLayer } from '../../utils/chartLayoutContract';
+import { buildKpiView, resolvePeriodFields, splitCurrentPrior, visibleDimensions } from '../../utils/dashboardViewModel';
+import { evalKpiValue } from '../../utils/kpiEvaluation';
 
 const FILTER_CONTROL_OPTIONS = [
   { id: 'year_selector', label: 'Year Selector' },
@@ -61,7 +63,16 @@ const ModelRecommendationsPanel = ({
   const acceptedCharts = acceptedChartIdsByModel[currentModelId] || new Set();
   const acceptedFilters = acceptedFilterIdsByModel[currentModelId] || new Set();
   const measures = (analysis?.classified_model?.measures || []).filter((m) => !m.is_hidden);
-  const dims = (analysis?.classified_model?.time_dimensions || []).concat(analysis?.classified_model?.dimensions || []).filter((d) => !d.is_hidden);
+  const dims = visibleDimensions(analysis?.classified_model);
+
+  // Growth on the sample records: the same figure the dashboard shows beside each KPI.
+  const sampleRows = analysis?.synthetic_rows || [];
+  const sampleSplit = splitCurrentPrior(sampleRows, resolvePeriodFields(analysis?.classified_model, sampleRows));
+  const sampleGrowth = (kpi) => buildKpiView({
+    name: kpi.kpi_name,
+    split: sampleSplit,
+    evalFn: (rows) => evalKpiValue(rows, kpi, measures.find((m) => m.technical_name === kpi.source_measure)),
+  }).growth;
 
   if (!analysis) {
     return (
@@ -201,6 +212,11 @@ const ModelRecommendationsPanel = ({
                     <span className="dim-chip">Agg: <strong>{k.aggregation}</strong></span>
                     {unitOrCurr && <span className="dim-chip">Unit: <strong>{unitOrCurr}</strong></span>}
                     <span className="dim-chip">Actual: <strong>{item.actual_value !== null && item.actual_value !== undefined ? Number(item.actual_value).toLocaleString(undefined, { maximumFractionDigits: 2 }) : 'N/A'}</strong></span>
+                    {sampleGrowth(k).label && (
+                      <span className="dim-chip" title="Current year vs the same months of the prior year, on the synthetic sample records">
+                        Growth (sample): <strong style={{ color: sampleGrowth(k).color }}>{sampleGrowth(k).label}</strong>
+                      </span>
+                    )}
                   </div>
                 </div>
 

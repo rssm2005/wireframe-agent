@@ -9,19 +9,22 @@ const isFilterActive = (val) => {
   return true;
 };
 
-const formatSummaryValue = (val, optionCount) => {
+const formatSummaryValue = (val, defaultText, optionText = String) => {
   if (Array.isArray(val)) {
-    if (val.length === 0) return `All (${optionCount})`;
-    return val.length <= 2 ? val.join(', ') : `${val.length} selected`;
+    if (val.length === 0) return defaultText;
+    return val.length <= 2 ? val.map(optionText).join(', ') : `${val.length} selected`;
   }
   if (typeof val === 'object' && val !== null) {
-    if (!val.start && !val.end) return `All (${optionCount})`;
+    if (!val.start && !val.end) return defaultText;
     return `${val.start || '…'} → ${val.end || '…'}`;
   }
-  if (!val || val === 'ALL') return `All (${optionCount})`;
+  if (!val || val === 'ALL') return defaultText;
   if (val === 'X' || val === true) return 'Active Only';
-  return String(val);
+  return optionText(val);
 };
+
+// "Calendar Year" reads as "Year" in the narrow chip.
+const shortLabel = (flt) => String(flt.displayLabel || flt.label).replace(/^Calendar (?=Year$|Month$)/, '');
 
 const AcceptedFilterBar = ({
   filterDefs = [],
@@ -31,6 +34,9 @@ const AcceptedFilterBar = ({
   isEditMode = false,
   onEditFilter = null,
   apiBase = '',
+  defaultText = () => 'All',
+  optionText = (_flt, value) => String(value),
+  badge = null,
 }) => {
   const [openFilterId, setOpenFilterId] = useState(null);
   const [searchTerms, setSearchTerms] = useState({});
@@ -61,7 +67,7 @@ const AcceptedFilterBar = ({
   const visibleDefs = isEditMode ? filterDefs : filterDefs.filter((f) => f.enabled !== false);
   const activeEntries = visibleDefs
     .filter((f) => isFilterActive(activeFilters[f.id]))
-    .map((f) => ({ id: f.id, label: f.displayLabel || f.label, val: activeFilters[f.id] }));
+    .map((f) => ({ id: f.id, flt: f, label: f.displayLabel || f.label, val: activeFilters[f.id] }));
 
   const handleRemoteSearch = async (flt, query) => {
     setSearchTerms((p) => ({ ...p, [flt.id]: query }));
@@ -98,6 +104,7 @@ const AcceptedFilterBar = ({
   return (
     <section className="sac-filter-container" aria-label="Dashboard Input Filters">
       <div className="sac-filter-main-row">
+        {badge && <span className="sac-badge" aria-hidden="true">{badge}</span>}
         <div className="sac-compact-filter-row">
           {visibleDefs.map((flt) => {
             const val = activeFilters[flt.id];
@@ -125,7 +132,7 @@ const AcceptedFilterBar = ({
                 ref={isOpen ? openItemRef : null}
                 className="sac-compact-filter-item"
               >
-                <div className={`sac-compact-filter-pill ${active ? 'is-active' : ''} ${isDisabled ? 'is-disabled' : ''}`}>
+                <div className={`sac-compact-filter-pill ${active ? 'is-active' : ''} ${isDisabled ? 'is-disabled' : ''} ${['year', 'month'].includes(flt.grain) ? 'is-period' : ''}`}>
                   <button
                     type="button"
                     disabled={isDisabled}
@@ -134,8 +141,8 @@ const AcceptedFilterBar = ({
                     onClick={() => setOpenFilterId((cur) => (cur === flt.id ? null : flt.id))}
                     aria-expanded={isOpen}
                   >
-                    <span className="sac-compact-filter-name">{flt.displayLabel || flt.label}:</span>
-                    <span className="sac-compact-filter-val">{formatSummaryValue(val, opts.length)}</span>
+                    <span className="sac-compact-filter-name">{shortLabel(flt)}:</span>
+                    <span className="sac-compact-filter-val">{formatSummaryValue(val, defaultText(flt), (v) => optionText(flt, v))}</span>
                     <ChevronDown size={12} className="sac-compact-filter-caret" />
                   </button>
                   {isEditMode && onEditFilter && (
@@ -235,7 +242,7 @@ const AcceptedFilterBar = ({
                                     }
                                   }}
                                 />
-                                <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{opt}</span>
+                                <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{optionText(flt, opt)}</span>
                               </label>
                             );
                           })}
@@ -289,7 +296,7 @@ const AcceptedFilterBar = ({
               <span key={entry.id} className="sac-active-chip-wrap">
                 <span className="sac-active-chip">
                   <span className="sac-chip-key">{entry.label}:</span>{' '}
-                  <strong>{formatSummaryValue(entry.val, 0)}</strong>
+                  <strong>{formatSummaryValue(entry.val, 'All', (v) => optionText(entry.flt, v))}</strong>
                   <button
                     type="button"
                     className="sac-chip-remove"

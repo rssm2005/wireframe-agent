@@ -1,7 +1,7 @@
 import { SAC_THEME, fmtCompactCurrency } from '../../utils/sacDashboardMapper.js';
 import { formatSapPeriodLabel } from '../../utils/semanticLabels.js';
 
-const FONT_FAMILY = "'Inter', 'IBM Plex Sans', system-ui, -apple-system, sans-serif";
+const FONT_FAMILY = "Arial, 'Helvetica Neue', Helvetica, sans-serif";
 
 const BASE_AXIS = {
   axisLine: { lineStyle: { color: '#C8D8E8', width: 1 } },
@@ -65,8 +65,6 @@ const buildCategoryXAxis = (categories = [], { boundaryGap = true } = {}) => {
     },
   };
 };
-
-const _MONTH_SHORT_FMT = new Intl.DateTimeFormat('en-US', { month: 'short' });
 
 /**
  * Formats monthly time-dimension axis labels to locale-aware 3-letter abbreviations
@@ -307,7 +305,7 @@ export const buildComboOption = (
   barData,
   lineName,
   lineData,
-  { currency = 'USD', lineIsPercent = false, barFormat = null, lineFormat = null } = {}
+  { currency = 'USD', lineIsPercent = false, barFormat = null, lineFormat = null, sharedAxis = false } = {}
 ) => {
   const resolvedBarFmt = barFormat || { kind: 'currency', currency, unit: '' };
   const resolvedLineFmt =
@@ -345,6 +343,7 @@ export const buildComboOption = (
       },
       {
         type: 'value',
+        show: !sharedAxis,
         ...BASE_AXIS,
         splitLine: { show: false },
         axisLabel: {
@@ -359,18 +358,19 @@ export const buildComboOption = (
         type: 'bar',
         barMaxWidth: 30,
         cursor: 'pointer',
-        itemStyle: { color: '#1769B0', borderRadius: [2, 2, 0, 0] },
+        itemStyle: { color: '#0A6ED1' },
         data: barData,
       },
       {
         name: lineName,
         type: 'line',
-        yAxisIndex: 1,
+        // Measures in the same unit share one scale, so bar and line heights compare honestly.
+        yAxisIndex: sharedAxis ? 0 : 1,
         smooth: false,
         symbol: 'circle',
         symbolSize: 7,
-        lineStyle: { width: 2.4, color: '#13A6A0' },
-        itemStyle: { color: '#13A6A0', borderColor: '#FFFFFF', borderWidth: 2 },
+        lineStyle: { width: 2.4, color: '#E9730C' },
+        itemStyle: { color: '#E9730C', borderColor: '#FFFFFF', borderWidth: 2 },
         data: lineData,
       },
     ],

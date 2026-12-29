@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { X, Plus, Calculator, CheckCircle2, AlertTriangle } from 'lucide-react';
 import axios from 'axios';
+import { visibleDimensions } from '../../utils/dashboardViewModel';
 
 const AGGS = ['SUM', 'AVG', 'MIN', 'MAX', 'COUNT', 'COUNT_DISTINCT', 'RATIO', 'PCT_CHANGE', 'PP_CHANGE'];
 
@@ -13,7 +14,7 @@ const CustomKPIModal = ({
   onClose,
 }) => {
   const measures = (classifiedModel?.measures || []).filter((m) => !m.is_hidden);
-  const dimensions = (classifiedModel?.dimensions || []).concat(classifiedModel?.time_dimensions || []).filter((d) => !d.is_hidden);
+  const dimensions = visibleDimensions(classifiedModel);
 
   const [form, setForm] = useState({
     kpi_name: '',

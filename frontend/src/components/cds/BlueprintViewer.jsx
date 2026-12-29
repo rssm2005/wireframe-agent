@@ -1,6 +1,6 @@
 import { useState, useMemo } from 'react';
 import {
-  X, Download, Copy, Check, Layout, Layers, Database, Palette, Move, CheckCircle2,
+  X, Download, Copy, Check, Layout, Database, Palette, CheckCircle2,
   AlertTriangle, FileJson, BookOpen, Calculator, ChevronDown, ChevronRight,
 } from 'lucide-react';
 

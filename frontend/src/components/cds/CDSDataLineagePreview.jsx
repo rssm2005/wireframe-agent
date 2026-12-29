@@ -46,12 +46,12 @@ const CDSDataLineagePreview = ({
               <TableIcon size={18} color="#1769C2" /> CDS Data Preview &amp; Lineage Separation
             </h3>
             <p className="demo-subtitle">
-              Strict separation between actual records ({lineage.actual_count ?? 20}), generated synthetic records ({lineage.synthetic_count ?? 50}), and exploratory combined view ({lineage.total_exploratory_count ?? 70}).
+              Strict separation between actual records ({lineage.actual_count ?? 20}), generated synthetic records ({lineage.synthetic_count ?? 80}), and exploratory combined view ({lineage.total_exploratory_count ?? 70}).
             </p>
           </div>
           {onRegenerate && (
             <button type="button" className="btn-toggle" onClick={onRegenerate} disabled={loading}>
-              <RefreshCw size={14} className={loading ? 'spin' : ''} /> Re-profile &amp; Regenerate {lineage.synthetic_count ?? 50} Synthetic
+              <RefreshCw size={14} className={loading ? 'spin' : ''} /> Re-profile &amp; Regenerate {lineage.synthetic_count ?? 80} Synthetic
             </button>
           )}
         </div>
@@ -62,7 +62,7 @@ const CDSDataLineagePreview = ({
           <div style={{ fontSize: '0.8rem' }}>
             <div><strong>Actual Lineage ({lineage.actual_count ?? 20} rows):</strong> {lineage.actual_disclaimer}</div>
             <div style={{ marginTop: '3px', color: '#475569' }}>
-              <strong>Synthetic Lineage ({lineage.synthetic_count ?? 50} rows):</strong> {lineage.synthetic_disclaimer}
+              <strong>Synthetic Lineage ({lineage.synthetic_count ?? 80} rows):</strong> {lineage.synthetic_disclaimer}
             </div>
           </div>
         </div>
@@ -123,7 +123,7 @@ const CDSDataLineagePreview = ({
               onClick={() => setActiveTab('synthetic')}
             >
               <Sparkles size={11} style={{ marginRight: '4px' }} />
-              Synthetic Records ({lineage.synthetic_count ?? 70})
+              Synthetic Records ({lineage.synthetic_count ?? 80})
             </button>
             <button
               type="button"
@@ -131,7 +131,7 @@ const CDSDataLineagePreview = ({
               style={{ padding: '6px 12px', fontSize: '0.76rem' }}
               onClick={() => setActiveTab('exploratory')}
             >
-              Exploratory Combined ({lineage.total_exploratory_count ?? 90})
+              Exploratory Combined ({lineage.total_exploratory_count ?? 100})
             </button>
           </div>
           <input

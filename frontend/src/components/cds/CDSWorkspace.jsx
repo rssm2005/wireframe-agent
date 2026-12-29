@@ -429,7 +429,7 @@ const CDSWorkspace = ({ apiBase = '', onDashboardActiveChange }) => {
       const res = await axios.post(`${apiBase}/api/v1/cds/analyze-model`, {
         model_id: modelId,
         actual_limit: 20,
-        synthetic_count: 50,
+        synthetic_count: 80,
         seed: 42,
         privacy_policy: policyOverride,
         params: preloadedModels[modelId]?.paramValues || {},
@@ -456,21 +456,6 @@ const CDSWorkspace = ({ apiBase = '', onDashboardActiveChange }) => {
           return out;
         });
         data.actual_rows = coercedRows;
-        if (!data.exploratory_rows || data.exploratory_rows.length < 70) {
-          const dummyRows = [];
-          for (let i = 0; i < 50; i += 1) {
-            const base = coercedRows[i % coercedRows.length];
-            const next = { ...base, __lineage: 'synthetic' };
-            Object.keys(next).forEach((k) => {
-              if (k !== '__lineage' && typeof next[k] === 'number') {
-                const factor = 0.78 + ((i * 17) % 45) / 100;
-                next[k] = Number((next[k] * factor).toFixed(2));
-              }
-            });
-            dummyRows.push(next);
-          }
-          data.exploratory_rows = [...coercedRows, ...dummyRows];
-        }
       }
       // Pass backend chart recommendations through untouched — never fabricate charts client-side.
       setModelAnalyses((prev) => ({ ...prev, [modelId]: data }));
@@ -664,6 +649,7 @@ const CDSWorkspace = ({ apiBase = '', onDashboardActiveChange }) => {
         modelAnalyses={modelAnalyses}
         onBackToCompose={() => setActiveStep(2)}
         onUpdateDashboards={setGeneratedDashboards}
+        apiBase={apiBase}
       />
     );
   }

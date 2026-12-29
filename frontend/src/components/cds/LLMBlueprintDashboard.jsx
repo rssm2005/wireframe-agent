@@ -183,8 +183,6 @@ const LLMBlueprintDashboard = ({
   );
   const currency = useMemo(() => detectCurrency(filteredRows.length ? filteredRows : allRows, sem), [filteredRows, allRows, sem]);
 
-  if (!blueprint) return null;
-
   const getAnalysisForModel = (modelId) => {
     if (!modelId) return primaryAnalysis;
     if (modelAnalyses[modelId]) return modelAnalyses[modelId];
@@ -199,6 +197,8 @@ const LLMBlueprintDashboard = ({
     const labels = ids.map((id) => resolveModelDisplayName(getAnalysisForModel(id)));
     return Array.from(new Set(labels)).filter(Boolean);
   }, [blueprint, modelAnalyses]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  if (!blueprint) return null;
 
   const getRows = (modelId, comp = null) => {
     const an = getAnalysisForModel(modelId);
@@ -564,7 +564,7 @@ const LLMBlueprintDashboard = ({
                 className={`sac-seg-btn ${lineageMode === 'exploratory' ? 'active' : ''}`}
                 onClick={() => setLineageMode('exploratory')}
               >
-                Exploratory ({primaryAnalysis?.exploratory_rows?.length ?? 70})
+                Exploratory ({primaryAnalysis?.exploratory_rows?.length ?? 100})
               </button>
             </div>
             <button

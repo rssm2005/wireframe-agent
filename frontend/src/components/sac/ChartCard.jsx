@@ -15,6 +15,8 @@ const ChartCard = ({
   emptyMessage = 'No records match the active filters.',
   footerNote = '',
   headerExtra = null,
+  unitNote = '',
+  badge = null,
   isEditMode = false,
   editToolbar = null,
   draggable = false,
@@ -66,7 +68,9 @@ const ChartCard = ({
           {subtitle && <p className="sac-card-subtitle" title={subtitle}>{subtitle}</p>}
         </div>
         <div className="sac-card-header-right">
+          {unitNote && <span className="sac-card-unit-note">{unitNote}</span>}
           {headerExtra}
+          {badge && <span className="sac-badge" aria-hidden="true">{badge}</span>}
         </div>
       </div>
 

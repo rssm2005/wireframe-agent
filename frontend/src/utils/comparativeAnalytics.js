@@ -30,7 +30,6 @@ export function evaluateComparison(
   metricName,
   actual,
   baseline,
-  _options = {},
 ) {
   if (actual === null || actual === undefined || baseline === null || baseline === undefined || !Number.isFinite(actual) || !Number.isFinite(baseline)) {
     return {

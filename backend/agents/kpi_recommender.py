@@ -1137,6 +1137,15 @@ Each object inside "kpis" MUST include:
             rec.validation_notes.append("Added from CDS metadata because the LLM returned too few valid KPIs.")
         topup_count = len(accepted) - before
 
+    # The UI edits and accepts KPIs by id, so "Gross Margin %" and "Gross Margin" must not share one.
+    used_ids: Set[str] = set()
+    for rec in accepted:
+        base, n = rec.kpi_id, 2
+        while rec.kpi_id in used_ids:
+            rec.kpi_id = f"{base}_{n}"
+            n += 1
+        used_ids.add(rec.kpi_id)
+
     validation = KpiValidationReport(
         total_candidates=total_candidates_seen,
         accepted_count=len(accepted),

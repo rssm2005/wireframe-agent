@@ -1,12 +1,10 @@
 import { useState } from 'react';
-import { ArrowLeft, Download, LayoutTemplate, BarChart3, Settings2, ChevronDown } from 'lucide-react';
+import { ArrowLeft, Download, LayoutTemplate, Settings2, ChevronDown } from 'lucide-react';
 
 const DashboardHeader = ({
-  pageTitle,
-  currency = 'USD',
+  pageTitle = '',
+  currency = '',
   modelId = '',
-  isDemo = true,
-  recordCount = null,
   isEditMode = false,
   onToggleEditMode = null,
   onBackToWorkflow,
@@ -25,13 +23,16 @@ const DashboardHeader = ({
         <span className="sac-brand-group">
           <img src="/Yash.png" alt="YASH Technologies" className="sac-yash-logo" />
           <span className="sac-brand-text-wrap">
-            <span className="sac-brand-mark">Wireframe Agent</span>
-            <span className="sac-brand-subtitle">Intelligent SAC Dashboard Designer</span>
+            <span className="sac-brand-mark">SAP Analytics Cloud</span>
           </span>
         </span>
+        <h1 className="sac-header-title" title={[modelId, pageTitle].filter(Boolean).join(' / ')}>
+          {modelId && <span className="sac-header-story">{modelId} / </span>}{pageTitle}
+        </h1>
       </div>
 
       <div className="sac-header-right">
+        <span className="sac-header-source">{['Wireframe', 'S/4HANA CDS', currency].filter(Boolean).join('  |  ')}</span>
         <div className="sac-header-actions">
           {onToggleEditMode && (
             <div className={`sac-mode-switch-wrap ${isEditMode ? 'is-edit' : ''}`}>

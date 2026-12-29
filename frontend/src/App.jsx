@@ -35,7 +35,7 @@ const generateShowcaseWidgets = () => {
 };
 
 function App() {
-  const [appMode, setAppMode] = useState('cds');
+  const [appMode] = useState('cds');
   const [sacDashboardActive, setSacDashboardActive] = useState(false);
   const [models, setModels] = useState([{ spaceId: 'RADH_S3P', modelId: 'ZFI_AM_DSO_KPI11' }]);
   const [showSpacesPanel, setShowSpacesPanel] = useState(false);
@@ -49,9 +49,9 @@ function App() {
   const [editMode, setEditMode] = useState(false);
   const [searchTerm, setSearchTerm] = useState('');
   const [currentPageIndex, setCurrentPageIndex] = useState(0);
-  const [availableMetadata, setAvailableMetadata] = useState({ dimensions: [], measures: [] });
+  const [availableMetadata] = useState({ dimensions: [], measures: [] });
   const [expandedRec, setExpandedRec] = useState(null);
-  const [mockDataset, setMockDataset] = useState(null);
+  const [mockDataset] = useState(null);
   const [loadingStatus, setLoadingStatus] = useState(null);
   const [showCustomChartModal, setShowCustomChartModal] = useState(false);
   const [customChartSelections, setCustomChartSelections] = useState({});

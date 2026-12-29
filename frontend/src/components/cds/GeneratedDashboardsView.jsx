@@ -1,4 +1,5 @@
 import { useState, useMemo } from 'react';
+import axios from 'axios';
 import { Pencil, Plus, Trash2, X } from 'lucide-react';
 import {
   applyGlobalFilters,
@@ -16,13 +17,13 @@ import {
   SAC_THEME,
 } from '../../utils/sacDashboardMapper';
 import {
-  toggleLinkedSelection,
   clearLinkedField,
   countLinkedSelections,
   filterRowsByLinkedSelections,
 } from '../../utils/linkedAnalysisManager';
-import { getKPIStatus } from '../../utils/kpiSemantics';
-import { evaluateComparison, resolveKpiComparisonAndHistory } from '../../utils/comparativeAnalytics';
+import {
+  MONTHS, buildChartView, buildKpiView, growth, monthOf, monthRangeLabel, resolvePeriodFields, splitCurrentPrior, timeGrain, visibleDimensions,
+} from '../../utils/dashboardViewModel';
 import { groupAnalyticalChartsByStoryLayer } from '../../utils/chartLayoutContract';
 import {
   evaluateKpiWithStatus,
@@ -36,15 +37,15 @@ import {
 } from '../../utils/semanticLabels';
 import {
   buildColumnOption,
-  buildLineOption,
   buildComboOption,
   buildHorizontalBarOption,
-  buildStacked100BarOption,
-  buildDonutOption,
   buildWaterfallOption,
   resolveMeasureFormatSpec,
   formatAxisOrTooltipValue,
 } from '../sac/sacChartOptions';
+import {
+  CY_COLOR, DONUT_COLORS, buildColumnComparison, buildRankedComparison, buildShareDonut, buildTrendComparison,
+} from '../sac/comparisonChartOptions';
 import DashboardHeader from '../sac/DashboardHeader';
 import GlobalFilterBar from '../sac/GlobalFilterBar';
 import AcceptedFilterBar from './AcceptedFilterBar';
@@ -58,16 +59,27 @@ import BlueprintViewer from './BlueprintViewer';
 import KPIEditorDrawer from './KPIEditorDrawer';
 import ReactECharts from 'echarts-for-react';
 
+const isPicked = (val) => (Array.isArray(val) ? val.length > 0 : Boolean(val) && val !== 'ALL');
+
+/** Sample rows every wireframe is drawn from. Actual SAP rows are never shown as dashboard figures. */
+const sampleRowsOf = (an) => (
+  an?.synthetic_rows?.length
+    ? an.synthetic_rows
+    : (an?.exploratory_rows || []).filter((r) => r.__lineage === 'synthetic')
+);
+
 const GeneratedDashboardsView = ({
   generatedDashboards = [],
   modelAnalyses = {},
   onBackToCompose,
   onUpdateDashboards = null,
+  apiBase = '',
 }) => {
   const [activeIdx, setActiveIdx] = useState(0);
   const [isEditMode, setIsEditMode] = useState(false);
   const [showUnsavedModal, setShowUnsavedModal] = useState(false);
-  const [lineageMode, setLineageMode] = useState('exploratory'); // actual | exploratory
+  const [generatedAt] = useState(() => new Date());
+  const [exportError, setExportError] = useState('');
   const [activeFilters, setActiveFilters] = useState({});
   const [linkedSelections, setLinkedSelections] = useState({});
   const [showBlueprint, setShowBlueprint] = useState(false);
@@ -80,8 +92,6 @@ const GeneratedDashboardsView = ({
   const [chartSizesByDash, setChartSizesByDash] = useState({});
   const [removedChartIdsByDash, setRemovedChartIdsByDash] = useState({});
   const [addedChartsByDash, setAddedChartsByDash] = useState({});
-  const [draggedWidgetId, setDraggedWidgetId] = useState(null);
-  const [dragOverWidgetId, setDragOverWidgetId] = useState(null);
   const [savedSnapshot, setSavedSnapshot] = useState({
     localChartOverrides: {},
     localKpiOverrides: {},
@@ -128,16 +138,7 @@ const GeneratedDashboardsView = ({
     () => resolveModelSemantics(primaryAnalysis?.classified_model, { kpis: [] }),
     [primaryAnalysis],
   );
-  const allPrimaryRows = useMemo(
-    () => (
-      lineageMode === 'actual'
-        ? (primaryAnalysis?.actual_rows || [])
-        : (primaryAnalysis?.synthetic_rows?.length
-            ? primaryAnalysis.synthetic_rows
-            : (primaryAnalysis?.exploratory_rows || []).filter((r) => r.__lineage === 'synthetic'))
-    ),
-    [primaryAnalysis, lineageMode],
-  );
+  const allPrimaryRows = useMemo(() => sampleRowsOf(primaryAnalysis), [primaryAnalysis]);
   const filterSlots = useMemo(() => {
     const dims = (primaryAnalysis?.classified_model?.dimensions || []).filter((d) => !d.is_hidden);
     const seenFields = new Set();
@@ -202,10 +203,10 @@ const GeneratedDashboardsView = ({
     if (!rawAccepted.length) return [];
     const dId = activeDash.dashboard_id;
     const overrides = localFilterOverridesByDash[dId] || {};
-    return rawAccepted.map((flt) => {
+    const defs = rawAccepted.map((flt) => {
       const merged = { ...flt, ...(overrides[flt.filter_id] || {}) };
       const field = merged.derivedFromDateField || merged.technicalFieldName;
-      const modelRows = getAnalysisForModel(merged.source_model_id)?.[lineageMode === 'actual' ? 'actual_rows' : 'synthetic_rows'] || allPrimaryRows;
+      const modelRows = merged.source_model_id ? sampleRowsOf(getAnalysisForModel(merged.source_model_id)) : allPrimaryRows;
       const opts = Array.from(
         new Set(
           modelRows
@@ -219,18 +220,33 @@ const GeneratedDashboardsView = ({
         label: merged.displayLabel,
         field,
         options: opts,
+        grain: merged.derivedGranularity || (/^\d{1,3}$/.test(opts[0] || '') || timeGrain(field, opts[0]) === 'year' ? timeGrain(field, opts[0]) : null),
       };
     });
-  }, [activeDash, localFilterOverridesByDash, lineageMode, allPrimaryRows]); // eslint-disable-line react-hooks/exhaustive-deps
+    // Year and month lead the filter bar, because they drive the CY vs PY comparison.
+    const order = (f) => (f.grain === 'year' ? 0 : f.grain === 'month' ? 1 : 2);
+    return defs.sort((a, b) => order(a) - order(b));
+  }, [activeDash, localFilterOverridesByDash, allPrimaryRows]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // A year filter picks the current year. The year before it stays available for the comparison.
+  const yearFilterIds = new Set([
+    ...acceptedFilterDefs.filter((f) => f.grain === 'year').map((f) => f.id),
+    ...(acceptedFilterDefs.length ? [] : filterSlots.filter((f) => timeGrain(f.field) === 'year').map((f) => f.id)),
+  ]);
+  const pickedYears = [
+    ...Array.from(yearFilterIds).flatMap((id) => (isPicked(activeFilters[id]) ? [activeFilters[id]].flat() : [])),
+    ...Object.entries(linkedSelections).filter(([f]) => timeGrain(f) === 'year').flatMap(([, v]) => v),
+  ];
 
   const applyAcceptedFiltersToRows = (rows, modelId) => {
     if (!acceptedFilterDefs.length) {
-      return applyGlobalFilters(rows, filterSlots, activeFilters);
+      const others = Object.fromEntries(Object.entries(activeFilters).filter(([id]) => !yearFilterIds.has(id)));
+      return applyGlobalFilters(rows, filterSlots, others);
     }
     const sampleRow = rows[0] || {};
     return rows.filter((row) =>
       acceptedFilterDefs.every((flt) => {
-        if (flt.enabled === false) return true;
+        if (flt.enabled === false || yearFilterIds.has(flt.id)) return true;
         const val = activeFilters[flt.id];
         if (val === null || val === undefined || val === '' || val === 'ALL') return true;
         if (Array.isArray(val) && val.length === 0) return true;
@@ -258,28 +274,21 @@ const GeneratedDashboardsView = ({
     );
   };
 
-  const getRowsForModel = (modelId) => {
+  /** Filtered rows of one model, split into current and prior year. */
+  const splitForModel = (modelId) => {
     const an = getAnalysisForModel(modelId);
-    if (!an) return [];
-    const base = lineageMode === 'actual'
-      ? (an.actual_rows || [])
-      : (an.synthetic_rows?.length
-          ? an.synthetic_rows
-          : (an.exploratory_rows || []).filter((r) => r.__lineage === 'synthetic'));
-    const globallyFiltered = applyAcceptedFiltersToRows(base, modelId);
-    return filterRowsByLinkedSelections(globallyFiltered, linkedSelections);
+    const base = sampleRowsOf(an);
+    const linked = Object.fromEntries(Object.entries(linkedSelections).filter(([f]) => timeGrain(f) !== 'year'));
+    const rows = filterRowsByLinkedSelections(applyAcceptedFiltersToRows(base, modelId), linked);
+    const fields = resolvePeriodFields(an?.classified_model, base);
+    return { ...splitCurrentPrior(rows, fields, pickedYears), fields };
   };
-
-  const filteredPrimary = useMemo(
-    () => filterRowsByLinkedSelections(applyAcceptedFiltersToRows(allPrimaryRows, primaryModelId), linkedSelections),
-    [allPrimaryRows, primaryModelId, acceptedFilterDefs, filterSlots, activeFilters, linkedSelections], // eslint-disable-line react-hooks/exhaustive-deps
-  );
+  const primarySplit = splitForModel(primaryModelId);
+  const shownRowCount = primarySplit.current.length + primarySplit.prior.length;
 
   const activeLinkedCount = countLinkedSelections(linkedSelections);
 
-  const currency = useMemo(() => detectCurrency(filteredPrimary.length ? filteredPrimary : allPrimaryRows, sem), [filteredPrimary, allPrimaryRows, sem]);
-
-  if (!activeDash) return null;
+  const currency = detectCurrency(primarySplit.current.length ? primarySplit.current : allPrimaryRows, sem);
 
   const captureDashboardCanvas = async () => {
     const html2canvas = (await import('html2canvas')).default;
@@ -359,42 +368,7 @@ const GeneratedDashboardsView = ({
     }
   };
 
-  const handleExportPpt = async () => {
-    setIsExporting(true);
-    try {
-      const canvas = await captureDashboardCanvas();
-      if (!canvas) return;
-      const imgData = canvas.toDataURL('image/png');
-      const title = activeDash.name || 'SAC Dashboard';
-      const slideHtml = `<!DOCTYPE html>
-<html xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:p="urn:schemas-microsoft-com:office:powerpoint">
-<head><meta charset="utf-8"><title>${title}</title>
-<style>
-  @page { size: 13.333in 7.5in; margin: 0.25in; }
-  html, body { margin: 0; padding: 0; width: 100%; height: 100%; background: #F4F8FD; font-family: Segoe UI, Arial, sans-serif; }
-  .slide { width: 100%; height: 100%; display: flex; flex-direction: column; align-items: center; justify-content: center; box-sizing: border-box; padding: 10px; }
-  img { max-width: 100%; max-height: 6.9in; width: auto; height: auto; object-fit: contain; display: block; border: 1px solid #DCE7F3; border-radius: 6px; }
-</style>
-</head>
-<body>
-  <div class="slide">
-    <img src="${imgData}" alt="${title}" />
-  </div>
-</body>
-</html>`;
-      const blob = new Blob([slideHtml], { type: 'application/vnd.ms-powerpoint;charset=utf-8' });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = `${activeDash.dashboard_id || 'sac_dashboard'}.ppt`;
-      a.click();
-      URL.revokeObjectURL(url);
-    } finally {
-      setIsExporting(false);
-    }
-  };
-
-  const effectiveBlueprint = useMemo(() => {
+  const effectiveBlueprint = (() => {
     const baseBp = activeDash?.blueprint;
     if (!baseBp || typeof baseBp !== 'object') return null;
     const dId = activeDash.dashboard_id;
@@ -486,7 +460,7 @@ const GeneratedDashboardsView = ({
       },
       widgets: updatedWidgets,
     };
-  }, [activeDash, localChartOverrides, localKpiOverrides, localFilterOverridesByDash]);
+  })();
 
   const handleExportBlueprint = () => {
     const bp = effectiveBlueprint;
@@ -534,8 +508,6 @@ const GeneratedDashboardsView = ({
     setEditingChart(null);
     setEditingWidget(null);
     setEditingDashFilter(null);
-    setDraggedWidgetId(null);
-    setDragOverWidgetId(null);
     setIsEditMode(false);
   };
 
@@ -588,8 +560,6 @@ const GeneratedDashboardsView = ({
     setEditingChart(null);
     setEditingWidget(null);
     setEditingDashFilter(null);
-    setDraggedWidgetId(null);
-    setDragOverWidgetId(null);
     setShowUnsavedModal(false);
     setIsEditMode(false);
   };
@@ -605,8 +575,6 @@ const GeneratedDashboardsView = ({
     setEditingChart(null);
     setEditingWidget(null);
     setEditingDashFilter(null);
-    setDraggedWidgetId(null);
-    setDragOverWidgetId(null);
     setShowUnsavedModal(false);
     setIsEditMode(false);
   };
@@ -615,10 +583,19 @@ const GeneratedDashboardsView = ({
     setShowUnsavedModal(false);
   };
 
-  const toggleFilterByField = (fieldName, value) => {
-    if (!fieldName || value === undefined || value === null) return;
-    setLinkedSelections((prev) => toggleLinkedSelection(prev, fieldName, value, { multi: true }));
+  // One click selects everything behind a category, e.g. all dates of a month in both years.
+  const toggleLinkedCategory = (field, values) => {
+    if (!field || !values?.length) return;
+    setLinkedSelections((prev) => {
+      const cur = prev[field] || [];
+      const isOn = values.every((v) => cur.includes(v));
+      const next = isOn ? cur.filter((v) => !values.includes(v)) : Array.from(new Set([...cur, ...values]));
+      return next.length ? { ...prev, [field]: next } : clearLinkedField(prev, field);
+    });
   };
+  const linkedLabels = (field, values) => Array.from(new Set(
+    values.map((v) => (timeGrain(field, v) === 'month' && monthOf(v) ? MONTHS[monthOf(v) - 1] : v)),
+  )).join(', ');
 
   const openChartEditor = (cw) => {
     if (!isEditMode) return;
@@ -648,14 +625,6 @@ const GeneratedDashboardsView = ({
     });
   };
 
-  const patchChartOverride = (widgetId, patch) => {
-    if (!isEditMode) return;
-    setLocalChartOverrides((prev) => ({
-      ...prev,
-      [widgetId]: { ...(prev[widgetId] || {}), ...patch },
-    }));
-  };
-
   const handleResizeChart = (widgetId, sizePatch) => {
     if (!isEditMode || !activeDash) return;
     const dId = activeDash.dashboard_id;
@@ -683,7 +652,7 @@ const GeneratedDashboardsView = ({
     const srcId = activeDash.source_models?.[0] || addedModelIds[0] || '';
     const cm = getAnalysisForModel(srcId)?.classified_model;
     const firstMeas = (cm?.measures || []).find((m) => !m.is_hidden)?.technical_name || '';
-    const firstDim = ([...(cm?.time_dimensions || []), ...(cm?.dimensions || [])]).find((d) => !d.is_hidden)?.technical_name || '';
+    const firstDim = visibleDimensions(cm)[0]?.technical_name || '';
     const newId = `custom_widget_${Date.now()}`;
     const newWidget = {
       widget_id: newId,
@@ -705,7 +674,7 @@ const GeneratedDashboardsView = ({
     }));
   };
 
-  const visibleCharts = useMemo(() => {
+  const visibleCharts = (() => {
     if (!activeDash) return [];
     const dId = activeDash.dashboard_id;
     const removed = new Set(removedChartIdsByDash[dId] || []);
@@ -719,43 +688,103 @@ const GeneratedDashboardsView = ({
       ...order.map((wid) => combined.find((cw) => cw.widget_id === wid)).filter(Boolean),
       ...combined.filter((cw) => !order.includes(cw.widget_id)),
     ];
-  }, [activeDash, removedChartIdsByDash, addedChartsByDash, chartOrderByDash]);
+  })();
 
-  const handleDropChart = (targetWidgetId) => {
-    if (!isEditMode || !activeDash || !draggedWidgetId || draggedWidgetId === targetWidgetId) return;
-    const dId = activeDash.dashboard_id;
-    const ids = visibleCharts.map((cw) => cw.widget_id);
-    const fromIdx = ids.indexOf(draggedWidgetId);
-    const toIdx = ids.indexOf(targetWidgetId);
-    if (fromIdx < 0 || toIdx < 0) return;
-    const next = [...ids];
-    const [moved] = next.splice(fromIdx, 1);
-    next.splice(toIdx, 0, moved);
-    setChartOrderByDash((prev) => ({ ...prev, [dId]: next }));
-    setDraggedWidgetId(null);
-    setDragOverWidgetId(null);
-  };
-
-  const renderChartWidget = (cw, defaultColSpan = 6) => {
+  /** Everything needed to draw one chart, shared by the screen and the PowerPoint export. */
+  const buildChartModel = (cw, slot = 'supporting') => {
     const ov = localChartOverrides[cw.widget_id] || {};
     const ch = { ...cw.chart, ...ov };
     const sourceId = ov.source_model_id || cw.source_model_id;
-    const rows = getRowsForModel(sourceId);
     const mAn = getAnalysisForModel(sourceId);
-    const displayTitle = ov.title !== undefined
-      ? ch.title
-      : resolveBusinessChartTitle(ch, mAn?.classified_model);
-    const mSem = resolveModelSemantics(mAn?.classified_model, { kpis: [] });
-    const mCrcy = detectCurrency(rows, mSem);
+    const split = splitForModel(sourceId);
+    const rows = split.current;
+    const title = ov.title !== undefined ? ch.title : resolveBusinessChartTitle(ch, mAn?.classified_model);
+    const currencyCode = detectCurrency(rows, resolveModelSemantics(mAn?.classified_model, { kpis: [] }));
     const dim = ch.dimensions?.[0];
     const meas = ch.measure;
-    const secMeas = ch.secondary_measure || undefined;
-    const chartColor = ov.color || SAC_THEME.primary;
-    const canCrossFilter = Boolean(dim);
+    const fields = Object.fromEntries((mAn?.classified_model?.fields || []).map((f) => [f.technical_name, f]));
+    const base = { cw, ov, ch, mAn, split, rows, title, currencyCode, dim, meas, fields };
 
+    const spec = meas ? resolveChartSeriesAggregation(meas, fields[meas], ch) : null;
+    const blocked = !rows.length || !meas || (ch.chart_type !== 'table' && spec.mode === 'UNVERIFIED');
+    if (blocked) {
+      const exec = resolveChartExecutionStatus({
+        totalModelRows: sampleRowsOf(mAn).length,
+        filteredRows: rows.length,
+        measure: meas,
+        dimension: dim,
+        measureExists: Boolean(fields[meas]),
+        dimensionExists: !dim || Boolean(fields[dim]),
+        ...(rows.length && spec ? { primaryAggMode: spec.mode, primaryAggReason: spec.reason } : {}),
+      });
+      return { ...base, kind: 'empty', message: exec.message };
+    }
+
+    const aggregateBy = (field) => {
+      const { mode } = resolveChartSeriesAggregation(field, fields[field], ch);
+      if (mode === 'UNVERIFIED') return null;
+      if (mode === 'AVG') return (b) => avgField(b, field);
+      if (mode === 'COUNT') return (b) => b.length;
+      if (mode === 'COUNT_DISTINCT') return (b) => countDistinct(b, field);
+      return (b) => sumField(b, field);
+    };
+    const aggregate = aggregateBy(meas);
+    const secMeas = ch.secondary_measure && ch.secondary_measure !== meas && aggregateBy(ch.secondary_measure) ? ch.secondary_measure : null;
+    const type = ch.chart_type || 'bar_column';
+    const fmt = resolveMeasureFormatSpec(meas, fields[meas], ch, currencyCode);
+    const view = aggregate && buildChartView({
+      split, dimension: dim, aggregate, name: title, rank: ov.rankMode || 'all', limit: slot === 'primary' ? 8 : 6,
+    });
+
+    let kind = 'other';
+    if (type === 'table') kind = 'table';
+    else if (secMeas && /combination/.test(type)) kind = 'combo';
+    else if (['line', 'area', 'time_series', 'combination_column_line'].includes(type) && view.grain) kind = 'trend';
+    else if (['donut', 'pie'].includes(type)) {
+      // Shares need non-negative parts, so returns that push a slice below zero are drawn as bars.
+      kind = split.current.length && view.current.every((v) => (v ?? 0) >= 0) ? 'donut' : 'ranked';
+    } else if (['bar_column', 'horizontal_bar', 'time_series', 'line', 'area', 'combination_column_line'].includes(type) && !secMeas) {
+      if (view.grain) kind = 'trend';
+      else kind = slot === 'primary' || type === 'horizontal_bar' || view.labels.length > 4 ? 'ranked' : 'columns';
+    }
+
+    const unit = fmt.kind === 'currency' ? currencyCode : fmt.kind === 'percent' ? '%' : fmt.unit || '';
+    const cutNote = view && view.total > view.shown ? `${ov.rankMode === 'bottom5' ? 'Bottom' : 'Top'} ${view.shown} of ${view.total}` : '';
+    const styleNote = kind === 'donut' ? `${split.cyLabel} share` : kind === 'trend' && view.hasPrior && type !== 'bar_column' && type !== 'line' && type !== 'area'
+      ? 'columns CY, line PY' : '';
+    return {
+      ...base, kind, type, view, fmt, secMeas, aggregateBy, note: [unit, cutNote, styleNote].filter(Boolean).join(' | '),
+    };
+  };
+
+  /** Largest five slices plus the rest, with share and growth. */
+  const donutSlices = (model) => {
+    const { split, dim, ch, fields, meas, title } = model;
+    const { mode } = resolveChartSeriesAggregation(meas, fields[meas], ch);
+    const full = buildChartView({ split, dimension: dim, aggregate: model.aggregateBy(meas), limit: Infinity, name: title });
+    const items = full.labels.map((name, i) => ({
+      name, value: full.current[i] ?? 0, prior: full.prior[i] ?? 0, raw: full.rawValues[i], growth: full.growth[i],
+    }));
+    let slices = items.filter((it) => it.value > 0);
+    if (slices.length > 6 && mode === 'SUM') {
+      const rest = slices.slice(5);
+      const add = (key) => rest.reduce((a, r) => a + r[key], 0);
+      const other = buildKpiView({
+        name: title, split: { current: [add('value')], prior: [add('prior')] }, evalFn: ([v]) => v,
+      });
+      slices = [...slices.slice(0, 5), { name: `Other (${rest.length})`, value: add('value'), raw: rest.flatMap((r) => r.raw), growth: other.growth }];
+    }
+    const total = slices.reduce((a, x) => a + x.value, 0);
+    return { total, slices: slices.map((x, i) => ({ ...x, color: DONUT_COLORS[i % DONUT_COLORS.length], share: total ? (x.value / total) * 100 : 0 })) };
+  };
+
+  const renderChartWidget = (cw, defaultColSpan = 6, badge = null) => {
+    const model = buildChartModel(cw, defaultColSpan >= 5 ? 'primary' : 'supporting');
+    const { ov, ch, split, rows, title: displayTitle, currencyCode: mCrcy, dim, meas, fields: fieldMetaMapChart } = model;
+    const chartColor = ov.color || CY_COLOR;
+    const canCrossFilter = Boolean(dim);
     const sizeCfg = chartSizesByDash[activeDash.dashboard_id]?.[cw.widget_id] || {};
-    const isPrimaryChart = defaultColSpan >= 6 || ch.story_layer === 'primary';
-    const chartHeight = sizeCfg.height ?? cw.height ?? (isPrimaryChart ? 280 : 235);
+    const chartHeight = sizeCfg.height ?? cw.height ?? (defaultColSpan >= 5 ? 262 : 222);
     const rankMode = ov.rankMode || 'all';
 
     const pencilBtn = isEditMode ? (
@@ -785,33 +814,73 @@ const GeneratedDashboardsView = ({
       </button>
     ) : null;
 
-    if (!rows.length || !meas) {
-      const mAnBase = getAnalysisForModel(sourceId);
-      const baseRowsCount = (
-        lineageMode === 'actual'
-          ? (mAnBase?.actual_rows || [])
-          : (mAnBase?.synthetic_rows?.length
-              ? mAnBase.synthetic_rows
-              : (mAnBase?.exploratory_rows || []).filter((r) => r.__lineage === 'synthetic'))
-      ).length;
-      const exec = resolveChartExecutionStatus({
-        totalModelRows: baseRowsCount,
-        filteredRows: rows.length,
-        measure: meas,
-        dimension: dim,
-        measureExists: Boolean(meas && (mAnBase?.classified_model?.fields || []).some((f) => f.technical_name === meas)),
-        dimensionExists: !dim || (mAnBase?.classified_model?.fields || []).some((f) => f.technical_name === dim),
-      });
+    const cardProps = {
+      title: displayTitle,
+      height: chartHeight,
+      isEditMode,
+      headerExtra: pencilBtn,
+      badge,
+      unitNote: model.note,
+      interactive: canCrossFilter,
+      selected: Boolean(dim && linkedSelections[dim]?.length),
+    };
+
+    if (model.kind === 'empty') {
+      return <ChartCard key={cw.widget_id} {...cardProps} interactive={false} empty={true} emptyMessage={model.message} />;
+    }
+
+    if (['trend', 'ranked', 'columns'].includes(model.kind)) {
+      const { view, fmt, type } = model;
+      const opts = { cyLabel: split.cyLabel, pyLabel: split.pyLabel, fmt, color: chartColor };
+      const option = model.kind === 'ranked'
+        ? buildRankedComparison(view, opts)
+        : model.kind === 'columns'
+          ? buildColumnComparison(view, opts)
+          : buildTrendComparison(view, {
+            ...opts,
+            style: type === 'line' || type === 'area' ? 'line' : type === 'bar_column' ? 'column' : 'column_line',
+            area: type === 'area',
+          });
       return (
         <ChartCard
           key={cw.widget_id}
-          title={displayTitle}
-          empty={true}
-          emptyMessage={exec.message}
-          height={chartHeight}
-          isEditMode={isEditMode}
-          headerExtra={pencilBtn}
+          {...cardProps}
+          sacType={type}
+          option={option}
+          onChartClick={canCrossFilter ? (p) => toggleLinkedCategory(dim, view.rawValues[p?.dataIndex]) : null}
         />
+      );
+    }
+
+    if (model.kind === 'donut') {
+      const { slices, total } = donutSlices(model);
+      const { fmt } = model;
+      return (
+        <ChartCard key={cw.widget_id} {...cardProps} sacType={model.type}>
+          <div className="sac-donut-split">
+            <div style={{ width: '46%', height: '100%' }}>
+              <ReactECharts
+                option={buildShareDonut(slices, formatAxisOrTooltipValue(total, fmt, { includeSymbol: false }), fmt)}
+                notMerge={true}
+                style={{ height: '100%', width: '100%' }}
+                opts={{ renderer: 'svg' }}
+                onEvents={{ click: (p) => toggleLinkedCategory(dim, slices[p?.dataIndex]?.raw) }}
+              />
+            </div>
+            <div className="sac-donut-legend is-wide">
+              {slices.map((x) => (
+                <button key={x.name} type="button" className="sac-donut-leg-row" onClick={() => toggleLinkedCategory(dim, x.raw)}>
+                  <span className="sac-leg-swatch" style={{ background: x.color }} />
+                  <span className="sac-leg-text">
+                    <span className="sac-leg-name" title={x.name}>{x.name}</span>
+                    <span className="sac-leg-val">{x.share.toFixed(1)}% | {formatAxisOrTooltipValue(x.value, fmt, { includeSymbol: false })}</span>
+                  </span>
+                  <span className={`sac-leg-growth ${x.growth.status}`}>{x.growth.label}</span>
+                </button>
+              ))}
+            </div>
+          </div>
+        </ChartCard>
       );
     }
 
@@ -819,18 +888,14 @@ const GeneratedDashboardsView = ({
       const maxDimCols = defaultColSpan <= 4 ? 1 : 2;
       const tableDims = (ch.dimensions || []).slice(0, maxDimCols);
       const isAdditive = (ch.aggregation || 'SUM').toUpperCase() === 'SUM';
-      const fieldMetaMap = Object.fromEntries((mAn?.classified_model?.fields || []).map((f) => [f.technical_name, f]));
+      const fieldMetaMap = fieldMetaMapChart;
       const labelFor = (f) => fieldMetaMap[f]?.label && !/^[A-Z0-9_]+$/i.test(fieldMetaMap[f].label)
         ? fieldMetaMap[f].label
         : humanizeTechnicalField(f);
 
       let tableRows = rows;
       let totalMeas = 0;
-      const yearField = mSem.d.yearDim?.technical_name || (rows[0]?.CalendarYear !== undefined ? 'CalendarYear' : null);
-      const years = yearField ? Array.from(new Set(rows.map((r) => String(r[yearField] || '')))).filter(Boolean).sort() : [];
-      const hasYoY = years.length >= 2;
-      const curY = hasYoY ? years[years.length - 1] : null;
-      const prevY = hasYoY ? years[years.length - 2] : null;
+      const hasYoY = split.prior.length > 0;
 
       if (tableDims.length > 0 && isAdditive) {
         const groupedMap = new Map();
@@ -847,9 +912,9 @@ const GeneratedDashboardsView = ({
           if (secMeas) out[secMeas] = sumField(bucket, secMeas);
           out.__sharePct = totalMeas !== 0 ? (out[meas] / totalMeas) * 100 : 0;
           if (hasYoY) {
-            const cyV = sumField(bucket.filter((r) => String(r[yearField]) === curY), meas);
-            const pyV = sumField(bucket.filter((r) => String(r[yearField]) === prevY), meas);
-            out.__yoyPct = pyV !== 0 ? ((cyV - pyV) / Math.abs(pyV)) * 100 : null;
+            const key = tableDims.map((d) => String(bucket[0]?.[d] ?? '—')).join(' | ');
+            const priorRows = split.prior.filter((r) => tableDims.map((d) => String(r[d] ?? '—')).join(' | ') === key);
+            out.__yoyPct = growth(displayTitle, out[meas], sumField(priorRows, meas)).pct;
           }
           return out;
         });
@@ -925,48 +990,11 @@ const GeneratedDashboardsView = ({
     }
 
     const grouped = dim ? Array.from(groupRowsBy(rows, dim).entries()) : [['All', rows]];
-    const fieldMetaMapChart = Object.fromEntries((mAn?.classified_model?.fields || []).map((f) => [f.technical_name, f]));
     const measLabel = resolveFieldDisplayLabel(meas, fieldMetaMapChart[meas]);
+    const secMeas = model.secMeas;
     const secMeasLabel = secMeas ? resolveFieldDisplayLabel(secMeas, fieldMetaMapChart[secMeas]) : null;
-    const primaryAggSpec = resolveChartSeriesAggregation(meas, fieldMetaMapChart[meas], ch);
-    const secAggSpec = secMeas ? resolveChartSeriesAggregation(secMeas, fieldMetaMapChart[secMeas], ch) : null;
-    const mAnBaseRows = (
-      lineageMode === 'actual'
-        ? (mAn?.actual_rows || [])
-        : (mAn?.synthetic_rows?.length
-            ? mAn.synthetic_rows
-            : (mAn?.exploratory_rows || []).filter((r) => r.__lineage === 'synthetic'))
-    ).length;
-    if (primaryAggSpec.mode === 'UNVERIFIED') {
-      const exec = resolveChartExecutionStatus({
-        totalModelRows: mAnBaseRows,
-        filteredRows: rows.length,
-        measure: meas,
-        dimension: dim,
-        primaryAggMode: primaryAggSpec.mode,
-        primaryAggReason: primaryAggSpec.reason,
-      });
-      return (
-        <ChartCard
-          key={cw.widget_id}
-          title={displayTitle}
-          empty={true}
-          emptyMessage={exec.message}
-          height={chartHeight}
-          isEditMode={isEditMode}
-          headerExtra={pencilBtn}
-        />
-      );
-    }
-    const aggFn = (bucket, field) => {
-      const spec = field === secMeas && secAggSpec ? secAggSpec : resolveChartSeriesAggregation(field, fieldMetaMapChart[field], ch);
-      if (spec.mode === 'UNVERIFIED') return null;
-      if (spec.mode === 'AVG') return avgField(bucket, field);
-      if (spec.mode === 'COUNT') return bucket.length;
-      if (spec.mode === 'COUNT_DISTINCT') return countDistinct(bucket, field);
-      return sumField(bucket, field);
-    };
-    const effectiveSecMeas = secMeas && secAggSpec?.mode !== 'UNVERIFIED' ? secMeas : undefined;
+    const effectiveSecMeas = model.secMeas || undefined;
+    const aggFn = (bucket, field) => model.aggregateBy(field)?.(bucket) ?? null;
     let sorted;
     if (rankMode === 'top5') {
       sorted = grouped
@@ -980,8 +1008,8 @@ const GeneratedDashboardsView = ({
         .sort((a, b) => a[2] - b[2])
         .slice(0, 5)
         .map(([k, b]) => [k, b]);
-    } else if (dim && (dim.toLowerCase().includes('month') || dim.toLowerCase().includes('quarter') || dim.toLowerCase().includes('year'))) {
-      sorted = grouped.sort((a, b) => a[0].localeCompare(b[0]));
+    } else if (timeGrain(dim, rows[0]?.[dim])) {
+      sorted = grouped.sort((a, b) => a[0].localeCompare(b[0], undefined, { numeric: true }));
     } else {
       sorted = grouped
         .map(([k, b]) => [k, b, aggFn(b, meas) ?? 0])
@@ -998,56 +1026,10 @@ const GeneratedDashboardsView = ({
       ? resolveMeasureFormatSpec(effectiveSecMeas, fieldMetaMapChart[effectiveSecMeas], ch, mCrcy)
       : null;
     const rawChartType = ch.chart_type || 'bar_column';
-    const isTimeDim = Boolean(dim && /month|quarter|year|date|period/i.test(String(dim)));
-    // Respect Gemini's chosen chart_type directly — never hijack "vs" titles into scatterplots
     const effectiveChartType = rawChartType;
 
-    const isHorizontalCatBar = labels.length > 5 && !isTimeDim && ['bar_column', 'horizontal_bar'].includes(effectiveChartType);
-    const effectiveHeight = !sizeCfg.height && isHorizontalCatBar && labels.length > 6
-      ? Math.max(chartHeight, Math.min(420, labels.length * 26 + 32))
-      : chartHeight;
-
-    if (effectiveChartType === 'donut' || effectiveChartType === 'pie') {
-      const total = vals1.reduce((a, b) => a + b, 0);
-      const donutData = labels.map((name, i) => ({ name, value: vals1[i] }));
-      const donutOpt = buildDonutOption(donutData, fmtCompactCurrency(total, mCrcy), { innerRadius: '54%', outerRadius: '80%', currency: mCrcy, showLegend: true });
-      if (ov.color && donutOpt?.series?.[0]?.data?.[0]) {
-        donutOpt.color = [chartColor, ...SAC_THEME.series.filter((c) => c !== chartColor)];
-      }
-      return (
-        <ChartCard
-          key={cw.widget_id}
-          title={displayTitle}
-          sacType={effectiveChartType}
-          height={chartHeight}
-          interactive={canCrossFilter}
-          selected={Boolean(dim && linkedSelections[dim]?.length)}
-          isEditMode={isEditMode}
-          headerExtra={pencilBtn}
-        >
-          <ReactECharts
-            option={donutOpt}
-            notMerge={true}
-            style={{ height: '100%', width: '100%' }}
-            opts={{ renderer: 'svg' }}
-            onEvents={canCrossFilter ? { click: (p) => toggleFilterByField(dim, p?.name) } : undefined}
-          />
-        </ChartCard>
-      );
-    }
-
     let option;
-    if (effectiveChartType === 'line' || effectiveChartType === 'area' || effectiveChartType === 'stacked_area' || effectiveChartType === 'time_series') {
-      const lineSeries = [{ name: measLabel, data: vals1, color: chartColor }];
-      if (effectiveSecMeas) lineSeries.push({ name: secMeasLabel || effectiveSecMeas, data: vals2, color: '#64748B' });
-      option = buildLineOption(labels, lineSeries, { currency: mCrcy });
-      if ((effectiveChartType === 'area' || effectiveChartType === 'stacked_area') && option?.series) {
-        option.series.forEach((s, idx) => {
-          s.areaStyle = { opacity: effectiveChartType === 'stacked_area' ? 0.28 : 0.16, color: idx === 0 ? chartColor : '#66A9DF' };
-          if (effectiveChartType === 'stacked_area') s.stack = 'total';
-        });
-      }
-    } else if (effectiveChartType === 'heat_map') {
+    if (effectiveChartType === 'heat_map') {
       const dim2 = ch.dimensions?.[1];
       if (dim && dim2) {
         const xCats = Array.from(new Set(rows.map((r) => formatSapPeriodLabel(String(r?.[dim] ?? ''), dim)))).slice(0, 8);
@@ -1087,7 +1069,9 @@ const GeneratedDashboardsView = ({
         option = buildHorizontalBarOption(labels, vals1, { currency: mCrcy, highlightTop: true, color: chartColor });
       }
     } else if (effectiveChartType === 'bullet') {
-      const targetVals = effectiveSecMeas ? vals2 : vals1.map((v) => Number((v * 1.1).toFixed(2)));
+      // Without a target measure the reference is the prior year, never an invented target.
+      const priorByKey = groupRowsBy(split.prior, dim);
+      const targetVals = effectiveSecMeas ? vals2 : rawLabels.map((k) => (priorByKey.has(k) ? Number((aggFn(priorByKey.get(k), meas) ?? 0).toFixed(2)) : null));
       option = {
         tooltip: { trigger: 'axis', axisPointer: { type: 'shadow' } },
         legend: { top: 0, right: 4, textStyle: { fontSize: 10, color: '#475569' } },
@@ -1095,7 +1079,7 @@ const GeneratedDashboardsView = ({
         xAxis: { type: 'value', axisLabel: { fontSize: 10, color: '#64748B', formatter: (v) => fmtCompactCurrency(v, mCrcy) } },
         yAxis: { type: 'category', data: labels, inverse: true, axisLabel: { fontSize: 10, color: '#334155' } },
         series: [
-          { name: secMeasLabel || 'Reference', type: 'bar', data: targetVals, barWidth: 16, barGap: '-80%', itemStyle: { color: '#DCE8F5', borderRadius: 2 }, z: 1 },
+          { name: secMeasLabel || split.pyLabel, type: 'bar', data: targetVals, barWidth: 16, barGap: '-80%', itemStyle: { color: '#DCE8F5', borderRadius: 2 }, z: 1 },
           { name: measLabel, type: 'bar', data: vals1, barWidth: 10, itemStyle: { color: chartColor, borderRadius: 2 }, z: 2 },
         ],
       };
@@ -1120,6 +1104,7 @@ const GeneratedDashboardsView = ({
         currency: mCrcy,
         barFormat: primaryFmt,
         lineFormat: secondaryFmt,
+        sharedAxis: primaryFmt.kind === secondaryFmt.kind && primaryFmt.unit === secondaryFmt.unit,
       });
       if (ov.color && option?.series?.[0]) option.series[0].itemStyle = { color: chartColor };
     } else if (effectiveChartType === 'waterfall') {
@@ -1140,9 +1125,6 @@ const GeneratedDashboardsView = ({
       if (option?.series) {
         option.series.forEach((s) => { s.stack = 'total'; });
       }
-    } else if (labels.length > 5 && !isTimeDim) {
-      option = buildHorizontalBarOption(labels, vals1, { currency: mCrcy, highlightTop: true, color: chartColor });
-      if (ov.color && option?.series?.[0]) option.series[0].itemStyle = { color: chartColor };
     } else {
       const colSeries = [{ name: measLabel, data: vals1, color: chartColor }];
       if (effectiveSecMeas) {
@@ -1154,18 +1136,204 @@ const GeneratedDashboardsView = ({
     return (
       <ChartCard
         key={cw.widget_id}
-        title={displayTitle}
+        {...cardProps}
         sacType={effectiveChartType}
-        height={effectiveHeight}
-        interactive={canCrossFilter}
-        selected={Boolean(dim && linkedSelections[dim]?.length)}
-        isEditMode={isEditMode}
-        headerExtra={pencilBtn}
         option={option}
-        onChartClick={canCrossFilter ? (p) => toggleFilterByField(dim, rawLabels[p?.dataIndex] ?? p?.name) : null}
+        onChartClick={canCrossFilter ? (p) => toggleLinkedCategory(dim, [rawLabels[p?.dataIndex]].filter(Boolean)) : null}
       />
     );
   };
+
+  /** Value, prior year and growth of one KPI, shared by the screen and the PowerPoint export. */
+  const buildKpiModel = (kw) => {
+    const k = localKpiOverrides[kw.widget_id]?.kpi || kw.kpi;
+    const split = splitForModel(kw.source_model_id);
+    const rows = split.current;
+    const mAn = getAnalysisForModel(kw.source_model_id);
+    const mObj = (mAn?.classified_model?.measures || []).find((m) => m.technical_name === k.source_measure);
+
+    const isCurrencyMeasureName = /(ineur|inusd|ingbp|ininr|incompanycodecurrency|intransactioncurrency)$/i.test(String(k.source_measure || ''));
+    const isExplicitPctFormula = Boolean(k.formula && String(k.formula).replace(/\s+/g, '').includes('*100'));
+    const isPct = (k.format_hint === 'percent' || isExplicitPctFormula) && !(isCurrencyMeasureName && !isExplicitPctFormula);
+    const isPctKpi = isPct || mObj?.semantic_type === 'ratio' || String(k.kpi_name || '').includes('%');
+    const isQtyKpi = !isPctKpi && (k.format_hint === 'quantity' || mObj?.semantic_type === 'quantity' || Boolean(k.unit_field || mObj?.unit_field));
+    const isCurrKpi = !isPctKpi && !isQtyKpi && (k.format_hint === 'currency' || mObj?.semantic_type === 'currency' || Boolean(k.currency_field || mObj?.currency_field));
+
+    let kpiUnit = '';
+    if (isPctKpi) {
+      kpiUnit = '%';
+    } else if (isCurrKpi) {
+      const fixedUnit = String(k.unit || mObj?.unit || '').trim().toUpperCase();
+      if (fixedUnit && fixedUnit.length <= 6) {
+        kpiUnit = fixedUnit;
+      } else {
+        const cField = k.currency_field || mObj?.currency_field;
+        const distinctCurrs = cField
+          ? Array.from(new Set(rows.map((r) => String(r?.[cField] || '').trim().toUpperCase()).filter(Boolean)))
+          : [];
+        // Preserve single verified document currency; omit badge instead of showing MIXED/UNKNOWN
+        kpiUnit = distinctCurrs.length === 1 ? distinctCurrs[0] : '';
+      }
+    } else if (isQtyKpi) {
+      const fixedUnit = String(k.unit || mObj?.unit || '').trim().toUpperCase();
+      const uField = k.unit_field || mObj?.unit_field;
+      const distinctUnits = uField
+        ? Array.from(new Set(rows.map((r) => String(r?.[uField] || '').trim().toUpperCase()).filter(Boolean)))
+        : [];
+      kpiUnit = fixedUnit || (distinctUnits.length === 1 ? distinctUnits[0] : '');
+    } else if (k.unit && k.unit.length <= 6) {
+      kpiUnit = String(k.unit).toUpperCase();
+    }
+
+    const kpiCurrencyForFmt = isCurrKpi ? (kpiUnit || currency) : '';
+    const fmtKpiNum = (v) => (
+      isPct
+        ? `${v.toFixed(1)}%`
+        : (isCurrKpi
+          ? fmtCompactCurrency(v, kpiCurrencyForFmt)
+          : (Math.abs(v) >= 10000 ? fmtCompactCurrency(v, '') : fmtNumber(v, Number.isInteger(v) ? 0 : 1)))
+    );
+
+    const intel = k.intelligence_decision || null;
+    const llmDir = localKpiOverrides[kw.widget_id]?.trend_direction
+      || (intel?.business_direction && intel.business_direction !== 'unclassified' ? intel.business_direction : null);
+    const result = evaluateKpiWithStatus(rows, k, mObj);
+    const { value, prior, growth: change } = buildKpiView({
+      name: k.kpi_name, split, evalFn: (set) => evalKpiValue(set, k, mObj),
+    });
+    const hasValue = value !== null && value !== undefined;
+    return {
+      kw, k, mObj, result, value, llmDir, intel,
+      name: k.kpi_name,
+      unit: isPct ? '' : kpiUnit,
+      formatted: hasValue ? fmtKpiNum(value) : 'Unavailable',
+      priorText: prior === null || prior === undefined ? 'No prior year data' : `PY ${fmtKpiNum(prior)}`,
+      change,
+    };
+  };
+
+  const { primaryCharts, supportingCharts, diagnostics: chartDiag } = groupAnalyticalChartsByStoryLayer(visibleCharts, {
+    getChartType: (cw) => localChartOverrides[cw.widget_id]?.chart_type ?? cw.chart?.chart_type ?? '',
+    getStoryLayer: (cw) => localChartOverrides[cw.widget_id]?.story_layer ?? cw.chart?.story_layer ?? null,
+  });
+
+  /** What each filter chip shows when nothing is picked, as in "Year: 2026 vs 2025". */
+  const filterDefaultText = (flt) => {
+    if (flt.grain === 'year' && primarySplit.cyYear) {
+      return primarySplit.prior.length ? `${primarySplit.cyYear} vs ${primarySplit.cyYear - 1}` : String(primarySplit.cyYear);
+    }
+    return flt.grain === 'month' ? monthRangeLabel(primarySplit, primarySplit.fields) : 'All';
+  };
+  const filterOptionText = (flt, value) => (flt.grain === 'month' && monthOf(value) ? MONTHS[monthOf(value) - 1] : String(value));
+  const filterText = (flt) => {
+    const val = activeFilters[flt.id];
+    if (flt.controlType === 'date_range') return val?.start || val?.end ? `${val.start || '…'} to ${val.end || '…'}` : 'All';
+    if (flt.grain === 'year' || !isPicked(val)) return filterDefaultText(flt);
+    const list = [val].flat().map((v) => filterOptionText(flt, v));
+    return list.length > 2 ? `${list.length} selected` : list.join(', ');
+  };
+
+  const footerNotes = [
+    'Change Year or Month in the filter bar: every CY vs PY figure recalculates',
+    'Click a month or bar to filter the whole page',
+    'Growth compares CY with the same months of PY',
+    'Hover any tile for value, PY and growth',
+  ];
+
+  const insightText = (() => {
+    const lead = activeDash?.kpi_widgets?.length ? buildKpiModel(activeDash.kpi_widgets[0]) : null;
+    const parts = [];
+    if (lead?.change.label) {
+      const verb = lead.change.pct > 0 ? 'up' : lead.change.pct < 0 ? 'down' : 'unchanged';
+      parts.push(`${lead.name} is ${verb}${lead.change.pct ? ` ${Math.abs(lead.change.pct).toFixed(1)}%` : ''} on the prior year`);
+    }
+    const ranked = [...primaryCharts, ...supportingCharts]
+      .map((cw) => buildChartModel(cw, 'primary'))
+      .find((m) => ['ranked', 'columns', 'donut'].includes(m.kind) && !m.ov.rankMode);
+    if (ranked && ranked.fields[ranked.meas]?.additivity === 'additive') {
+      const total = sumField(ranked.split.current, ranked.meas);
+      if (total > 0 && ranked.view.current[0] > 0) {
+        parts.push(`${ranked.view.labels[0]} leads ${humanizeTechnicalField(ranked.dim)} with ${((ranked.view.current[0] / total) * 100).toFixed(1)}% of ${humanizeTechnicalField(ranked.meas)}`);
+      }
+    }
+    return parts.join('. ');
+  })();
+
+  const handleExportPpt = async () => {
+    setIsExporting(true);
+    setExportError('');
+    try {
+      const plain = (cw, slot) => {
+        const m = buildChartModel(cw, slot);
+        const out = { title: m.title, note: m.note || '', kind: m.kind, message: m.message || '', categories: [], series: [], growth: [] };
+        const growthOf = (list) => list.map((g) => ({ label: g.label, status: g.status }));
+        if (m.kind === 'donut') {
+          const { slices } = donutSlices(m);
+          return { ...out, categories: slices.map((x) => x.name), series: [{ name: m.split.cyLabel, values: slices.map((x) => x.value) }], growth: growthOf(slices.map((x) => x.growth)) };
+        }
+        if (['trend', 'ranked', 'columns'].includes(m.kind)) {
+          return {
+            ...out,
+            style: m.type === 'line' || m.type === 'area' ? 'line' : m.type === 'bar_column' ? 'column' : 'column_line',
+            categories: m.view.labels,
+            series: [
+              { name: m.split.cyLabel, values: m.view.current },
+              ...(m.view.hasPrior ? [{ name: m.split.pyLabel, values: m.view.prior }] : []),
+            ],
+            growth: growthOf(m.view.growth),
+          };
+        }
+        if (m.kind === 'empty') return out;
+        // Remaining chart types are exported as columns (with a line for a second measure).
+        const second = m.secMeas && buildChartView({ split: m.split, dimension: m.dim, aggregate: m.aggregateBy(m.secMeas), limit: Infinity });
+        const at = (key) => second.labels.indexOf(key);
+        return {
+          ...out,
+          kind: 'combo',
+          categories: m.view.labels,
+          series: [
+            { name: resolveFieldDisplayLabel(m.meas, m.fields[m.meas]), values: m.view.current },
+            ...(second ? [{ name: resolveFieldDisplayLabel(m.secMeas, m.fields[m.secMeas]), values: m.view.labels.map((l) => (at(l) < 0 ? null : second.current[at(l)])) }] : []),
+          ],
+        };
+      };
+      const defs = acceptedFilterDefs.length ? acceptedFilterDefs.filter((f) => f.enabled !== false) : filterSlots;
+      const payload = {
+        title: activeDash.name,
+        model: activeModelLabels.join(' + '),
+        currency,
+        tabs: generatedDashboards.map((d) => d.name),
+        active_tab: Math.max(0, generatedDashboards.indexOf(activeDash)),
+        filters: defs.map((f) => ({ label: f.displayLabel || f.label, value: filterText(f), highlighted: ['year', 'month'].includes(f.grain) })),
+        kpis: (activeDash.kpi_widgets || []).slice(0, 7).map((kw) => {
+          const m = buildKpiModel(kw);
+          return { title: m.name, value: m.formatted, unit: m.unit, prior: m.priorText, growth: m.change.label, status: m.change.status };
+        }),
+        charts: [...primaryCharts.map((cw) => plain(cw, 'primary')), ...supportingCharts.map((cw) => plain(cw, 'supporting'))],
+        notes: footerNotes,
+      };
+      const res = await axios.post(`${apiBase}/api/v2/dashboard-view.pptx`, payload, { responseType: 'blob' });
+      const url = URL.createObjectURL(res.data);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `${activeDash.dashboard_id || 'sac_dashboard'}.pptx`;
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch (err) {
+      setExportError(`PowerPoint export failed: ${err.message}`);
+    } finally {
+      setIsExporting(false);
+    }
+  };
+
+  if (!activeDash) return null;
+
+  const llmRowsShared = Object.values(modelAnalyses)
+    .reduce((total, an) => total + (an?.llm_data_sharing?.synthetic_rows_sent || 0), 0);
+  const metadataCharts = [...primaryCharts, ...supportingCharts]
+    .filter((cw) => cw.chart?.selectionSource === 'deterministic_fallback').length;
+  const chartCount = primaryCharts.length + supportingCharts.length;
+  const badgeFor = (cw) => (cw === primaryCharts[0] ? 2 : cw === supportingCharts[0] ? 3 : null);
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', flex: 1, minWidth: 0, width: '100%', height: '100%', overflow: 'hidden' }}>
@@ -1173,9 +1341,7 @@ const GeneratedDashboardsView = ({
         <DashboardHeader
           pageTitle={activeDash.name}
           currency={currency}
-          modelId={activeModelLabels.join(' + ') || 'CDS Model'}
-          isDemo={true}
-          recordCount={filteredPrimary.length}
+          modelId={activeModelLabels.some((l) => activeDash.name?.startsWith(l)) ? '' : activeModelLabels.join(' + ')}
           isEditMode={isEditMode}
           onToggleEditMode={handleToggleEditMode}
           onBackToWorkflow={onBackToCompose}
@@ -1202,19 +1368,12 @@ const GeneratedDashboardsView = ({
             ))}
           </div>
           <span className="sac-nav-updated">
-            {generatedDashboards.length} User-Configured Dashboard(s)
+            Updated {generatedAt.toLocaleString('en-GB', { day: '2-digit', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' })}
           </span>
         </nav>
 
         <div className="sac-workspace-row">
           <div className="sac-canvas">
-            <div className="sac-page-heading-bar">
-              <h1 className="sac-page-title">{activeDash.name}</h1>
-              <span className="sac-page-subtitle">
-                Model: {activeModelLabels.join(', ') || 'CDS Model'}
-              </span>
-            </div>
-
             {acceptedFilterDefs.length > 0 ? (
               <AcceptedFilterBar
                 filterDefs={acceptedFilterDefs}
@@ -1229,7 +1388,10 @@ const GeneratedDashboardsView = ({
                   if (!isEditMode) return;
                   setEditingDashFilter({ ...flt });
                 }}
-                dataScopeLabel={lineageMode === 'actual' ? 'Actual Preview (Max 20)' : 'Exploratory (Simulated)'}
+                defaultText={filterDefaultText}
+                optionText={filterOptionText}
+                apiBase={apiBase}
+                badge={1}
               />
             ) : (
               <GlobalFilterBar
@@ -1240,7 +1402,7 @@ const GeneratedDashboardsView = ({
                   setActiveFilters({});
                   setLinkedSelections({});
                 }}
-                filteredCount={filteredPrimary.length}
+                filteredCount={shownRowCount}
                 totalCount={allPrimaryRows.length}
               />
             )}
@@ -1261,7 +1423,7 @@ const GeneratedDashboardsView = ({
                   marginBottom: '8px',
                 }}
               >
-                <span style={{ fontWeight: 700 }}>Linked Analysis ({activeLinkedCount}):</span>
+                <span style={{ fontWeight: 700 }}>Linked Analysis:</span>
                 {Object.entries(linkedSelections).map(([fld, vals]) => (
                   <span
                     key={fld}
@@ -1276,7 +1438,7 @@ const GeneratedDashboardsView = ({
                       fontWeight: 600,
                     }}
                   >
-                    {fld}: {vals.join(', ')}
+                    {humanizeTechnicalField(fld)}: {linkedLabels(fld, vals)}
                     <button
                       type="button"
                       onClick={() => setLinkedSelections((p) => clearLinkedField(p, fld))}
@@ -1307,73 +1469,18 @@ const GeneratedDashboardsView = ({
               </div>
             )}
 
+            {exportError && (
+              <div role="alert" className="error-banner">
+                <span>{exportError}</span>
+                <button type="button" onClick={() => setExportError('')} aria-label="Dismiss"><X size={12} /></button>
+              </div>
+            )}
+
             <div className="sac-page-content">
               {activeDash.kpi_widgets?.length > 0 && (
-                <KPIGrid count={Math.min(6, activeDash.kpi_widgets.length)}>
+                <KPIGrid count={Math.min(7, activeDash.kpi_widgets.length)} badge={4}>
                   {activeDash.kpi_widgets.map((kw) => {
-                    const k = localKpiOverrides[kw.widget_id]?.kpi || kw.kpi;
-                    const rows = getRowsForModel(kw.source_model_id);
-                    const mAn = getAnalysisForModel(kw.source_model_id);
-                    const mSem = resolveModelSemantics(mAn?.classified_model, { kpis: [] });
-                    const mObj = (mAn?.classified_model?.measures || []).find((m) => m.technical_name === k.source_measure);
-
-                    const isCurrencyMeasureName = /(ineur|inusd|ingbp|ininr|incompanycodecurrency|intransactioncurrency)$/i.test(String(k.source_measure || ''));
-                    const isExplicitPctFormula = Boolean(k.formula && String(k.formula).replace(/\s+/g, '').includes('*100'));
-                    const isPct = (k.format_hint === 'percent' || isExplicitPctFormula) && !(isCurrencyMeasureName && !isExplicitPctFormula);
-                    const isPctKpi = isPct || mObj?.semantic_type === 'ratio' || String(k.kpi_name || '').includes('%');
-                    const isQtyKpi = !isPctKpi && (k.format_hint === 'quantity' || mObj?.semantic_type === 'quantity' || Boolean(k.unit_field || mObj?.unit_field));
-                    const isCurrKpi = !isPctKpi && !isQtyKpi && (k.format_hint === 'currency' || mObj?.semantic_type === 'currency' || Boolean(k.currency_field || mObj?.currency_field));
-
-                    let kpiUnit = '';
-                    if (isPctKpi) {
-                      kpiUnit = '%';
-                    } else if (isCurrKpi) {
-                      const fixedUnit = String(k.unit || mObj?.unit || '').trim().toUpperCase();
-                      if (fixedUnit && fixedUnit.length <= 6) {
-                        kpiUnit = fixedUnit;
-                      } else {
-                        const cField = k.currency_field || mObj?.currency_field;
-                        const distinctCurrs = cField
-                          ? Array.from(new Set(rows.map((r) => String(r?.[cField] || '').trim().toUpperCase()).filter(Boolean)))
-                          : [];
-                        // Preserve single verified document currency; omit badge instead of showing MIXED/UNKNOWN
-                        kpiUnit = distinctCurrs.length === 1 ? distinctCurrs[0] : '';
-                      }
-                    } else if (isQtyKpi) {
-                      const fixedUnit = String(k.unit || mObj?.unit || '').trim().toUpperCase();
-                      const uField = k.unit_field || mObj?.unit_field;
-                      const distinctUnits = uField
-                        ? Array.from(new Set(rows.map((r) => String(r?.[uField] || '').trim().toUpperCase()).filter(Boolean)))
-                        : [];
-                      kpiUnit = fixedUnit || (distinctUnits.length === 1 ? distinctUnits[0] : '');
-                    } else if (k.unit && k.unit.length <= 6) {
-                      kpiUnit = String(k.unit).toUpperCase();
-                    }
-
-                    const kpiCurrencyForFmt = isCurrKpi ? (kpiUnit || currency) : '';
-                    const fmtKpiNum = (v) => (
-                      isPct
-                        ? `${v.toFixed(1)}%`
-                        : (isCurrKpi
-                          ? fmtCompactCurrency(v, kpiCurrencyForFmt)
-                          : (Math.abs(v) >= 10000 ? fmtCompactCurrency(v, '') : fmtNumber(v, 1)))
-                    );
-
-                    const intel = k.intelligence_decision || null;
-                    const llmDir = localKpiOverrides[kw.widget_id]?.trend_direction
-                      || (intel?.business_direction && intel.business_direction !== 'unclassified' ? intel.business_direction : null);
-
-                    const evalResult = evaluateKpiWithStatus(rows, k, mObj);
-                    const { displayVal, cmpLabel, statusObj, hist } = resolveKpiComparisonAndHistory({
-                      rows,
-                      kpiName: k.kpi_name,
-                      evalFn: (rSet) => evalKpiValue(rSet, k, mObj),
-                      fmtFn: fmtKpiNum,
-                      sem: mSem,
-                      classifiedModel: mAn?.classified_model,
-                    });
-
-                    const formatted = displayVal === null ? 'Unavailable' : fmtKpiNum(displayVal);
+                    const { k, result: evalResult, value: displayVal, formatted, unit: kpiUnit, priorText, change, llmDir, intel, mObj } = buildKpiModel(kw);
                     const unavailableHint = evalResult.status === 'unverified'
                       ? evalResult.reason
                       : (evalResult.status === 'zero_denominator'
@@ -1386,9 +1493,9 @@ const GeneratedDashboardsView = ({
                         title={k.kpi_name}
                         value={formatted}
                         unit={kpiUnit}
-                        comparison={cmpLabel}
-                        status={statusObj}
-                        historicalValues={hist}
+                        comparison={priorText}
+                        delta={change.label}
+                        tone={change.status === 'favorable' ? 'positive' : change.status === 'unfavorable' ? 'negative' : 'neutral'}
                         unavailable={displayVal === null}
                         unavailableHint={unavailableHint}
                         isEditMode={isEditMode}
@@ -1399,7 +1506,8 @@ const GeneratedDashboardsView = ({
                             decimal_precision: 2,
                             trend_direction: llmDir || 'higher_is_better',
                             comparison_logic: intel?.comparison_metric || 'Period-over-period',
-                            actual_value: displayVal,
+                            // The editor labels this figure as actual data, so it must come from the actual rows.
+                            actual_value: evalKpiValue(getAnalysisForModel(kw.source_model_id)?.actual_rows || [], k, mObj),
                           },
                         }) : null}
                       />
@@ -1408,10 +1516,10 @@ const GeneratedDashboardsView = ({
                 </KPIGrid>
               )}
 
-              {activeDash.kpi_widgets?.length > 0 && (() => {
+              {isEditMode && activeDash.kpi_widgets?.length > 0 && (() => {
                 const diagnosticItems = activeDash.kpi_widgets.map((kw) => {
                   const k = localKpiOverrides[kw.widget_id]?.kpi || kw.kpi;
-                  const rows = getRowsForModel(kw.source_model_id);
+                  const rows = splitForModel(kw.source_model_id).current;
                   const mAn = getAnalysisForModel(kw.source_model_id);
                   const mObj = (mAn?.classified_model?.measures || []).find((m) => m.technical_name === k.source_measure);
                   const ev = evaluateKpiWithStatus(rows, k, mObj);
@@ -1430,15 +1538,7 @@ const GeneratedDashboardsView = ({
                 );
               })()}
 
-              {(() => {
-                const { primaryCharts, supportingCharts, diagnostics: chartDiag } = groupAnalyticalChartsByStoryLayer(
-                  visibleCharts,
-                  {
-                    getChartType: (cw) => localChartOverrides[cw.widget_id]?.chart_type ?? cw.chart?.chart_type ?? '',
-                    getStoryLayer: (cw) => localChartOverrides[cw.widget_id]?.story_layer ?? cw.chart?.story_layer ?? null,
-                  },
-                );
-                return (
+              {(
                   <div className="sac-analytical-chart-rows">
                     {!chartDiag.isComplete && chartDiag.message && (
                       <div
@@ -1462,7 +1562,7 @@ const GeneratedDashboardsView = ({
                       >
                         {primaryCharts.map((cw, idx) => (
                           <div key={cw.widget_id} className="sac-dashboard-chart-cell">
-                            {renderChartWidget(cw, idx === 0 ? 7 : 5)}
+                            {renderChartWidget(cw, idx === 0 ? 7 : 5, badgeFor(cw))}
                           </div>
                         ))}
                       </div>
@@ -1474,7 +1574,7 @@ const GeneratedDashboardsView = ({
                       >
                         {supportingCharts.map((cw) => (
                           <div key={cw.widget_id} className="sac-dashboard-chart-cell">
-                            {renderChartWidget(cw, 4)}
+                            {renderChartWidget(cw, 4, badgeFor(cw))}
                           </div>
                         ))}
                       </div>
@@ -1493,53 +1593,25 @@ const GeneratedDashboardsView = ({
                       </div>
                     )}
                   </div>
-                );
-              })()}
+              )}
 
-              {/* Grounded Business Insights Strip (computed strictly from active filtered rows) */}
-              {(() => {
-                const insights = [];
-                const firstMeas = sem.m.netRevenue?.technical_name || activeDash.kpi_widgets?.[0]?.kpi?.source_measure;
-                const firstDim = sem.d.salesOrgDim?.technical_name || sem.d.customerGroupDim?.technical_name || sem.d.productGroupDim?.technical_name;
-                if (firstMeas && firstDim && filteredPrimary.length > 0) {
-                  const grp = groupRowsBy(filteredPrimary, firstDim);
-                  const total = sumField(filteredPrimary, firstMeas);
-                  const ranked = Array.from(grp.entries())
-                    .map(([k, b]) => ({ k, v: sumField(b, firstMeas) }))
-                    .sort((a, b) => b.v - a.v);
-                  if (ranked.length > 0 && total > 0) {
-                    const top = ranked[0];
-                    const share = ((top.v / total) * 100).toFixed(1);
-                    insights.push(`Top ${humanizeTechnicalField(firstDim)} contributor: ${top.k} (${fmtCompactCurrency(top.v, currency)}, ${share}% of total).`);
-                  }
-                }
-                if (insights.length === 0) return null;
-                return (
-                  <div style={{
-                    display: 'flex',
-                    flexWrap: 'wrap',
-                    gap: '10px',
-                    padding: '8px 12px',
-                    background: '#FFFFFF',
-                    border: '1px solid #DCE6F1',
-                    borderLeft: '3px solid #1769C2',
-                    borderRadius: '6px',
-                    fontSize: '0.74rem',
-                    color: '#172B45',
-                  }}>
-                    <strong style={{ color: '#12345A' }}>Key Insight:</strong>
-                    <span>{insights.join(' · ')}</span>
-                  </div>
-                );
-              })()}
+              {insightText && (
+                <div className="sac-insight-banner">
+                  <span className="sac-insight-label">Key insight</span>
+                  <span>{insightText}.</span>
+                </div>
+              )}
             </div>
 
             <DashboardFooter
               pageNum={activeIdx + 1}
               totalPages={generatedDashboards.length}
-              rowCount={filteredPrimary.length}
-              llmRowsSent={0}
-              generationSource="cds_multi_model"
+              rowCount={shownRowCount}
+              llmRowsSent={llmRowsShared}
+              notes={footerNotes}
+              sourceText={metadataCharts === 0
+                ? 'Charts chosen by the LLM'
+                : `Charts: ${chartCount - metadataCharts} chosen by the LLM, ${metadataCharts} from metadata rules`}
             />
           </div>
         </div>
@@ -1570,10 +1642,7 @@ const GeneratedDashboardsView = ({
         const srcAnalysis = getAnalysisForModel(d.source_model_id);
         const srcModel = srcAnalysis?.classified_model;
         const srcMeasures = (srcModel?.measures || []).filter((m) => !m.is_hidden);
-        const srcDims = [
-          ...(srcModel?.time_dimensions || []).filter((x) => !x.is_hidden),
-          ...(srcModel?.dimensions || []).filter((x) => !x.is_hidden),
-        ];
+        const srcDims = visibleDimensions(srcModel);
         const updateDraft = (patch) => setEditingChart((prev) => ({ ...prev, draft: { ...prev.draft, ...patch } }));
 
         return (
@@ -1762,10 +1831,7 @@ const GeneratedDashboardsView = ({
                         const nextSrc = e.target.value;
                         const nextCm = getAnalysisForModel(nextSrc)?.classified_model;
                         const nextMeas = (nextCm?.measures || []).filter((m) => !m.is_hidden);
-                        const nextDims = [
-                          ...(nextCm?.time_dimensions || []).filter((x) => !x.is_hidden),
-                          ...(nextCm?.dimensions || []).filter((x) => !x.is_hidden),
-                        ];
+                        const nextDims = visibleDimensions(nextCm);
                         updateDraft({
                           source_model_id: nextSrc,
                           measure: nextMeas.some((m) => m.technical_name === d.measure) ? d.measure : (nextMeas[0]?.technical_name || ''),

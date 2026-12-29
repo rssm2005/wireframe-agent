@@ -8,10 +8,12 @@ from pydantic import BaseModel
 from adapters import CDSConsumptionViewAdapter, CDSMetadataExtractionService
 from agents.classifier import classify_model
 from app.adt_client import SAPADTError, resolve_default_cds_params, sap_adt_client
+from pipeline.dashboard_deck import DashboardView, render_view
 from pipeline.planner import blueprint
 from pipeline.pptx_render import render
 
 router = APIRouter()
+PPTX = "application/vnd.openxmlformats-officedocument.presentationml.presentation"
 extractor = CDSMetadataExtractionService(adapter=CDSConsumptionViewAdapter())
 
 class BlueprintRequest(BaseModel):
@@ -56,5 +58,11 @@ async def create_dashboard(req: DashboardRequest):
         raise HTTPException(status_code=422, detail="Send 1 to 10 CDS view names.")
     pages = [await build(BlueprintRequest(model_id=m)) for m in req.model_ids]
     return Response(await asyncio.to_thread(render, pages, req.illustrative),
-                    media_type="application/vnd.openxmlformats-officedocument.presentationml.presentation",
+                    media_type=PPTX,
                     headers={"Content-Disposition": 'attachment; filename="dashboards.pptx"'})
+
+@router.post("/api/v2/dashboard-view.pptx")
+async def export_dashboard_view(view: DashboardView):
+    """The dashboard on screen, with the figures the browser sends, as an editable slide."""
+    return Response(await asyncio.to_thread(render_view, view), media_type=PPTX,
+                    headers={"Content-Disposition": 'attachment; filename="dashboard.pptx"'})

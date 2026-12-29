@@ -66,7 +66,7 @@ export function formatVariance(varianceValue, varianceUnit = '%', decimals = 1) 
  * Accepts either a key from KPI_SEMANTIC_DEFINITIONS or a custom definition object:
  * `{ direction: 'higher_is_better' | 'lower_is_better' | 'neutral', varianceUnit: '%' | 'pp' | 'days', decimals?: number }`
  */
-export function getKPIStatus(kpiDefinition, currentValue, comparisonValue, { flatThreshold = 0.001 } = {}) {
+export function getKPIStatus(kpiDefinition, currentValue, comparisonValue) {
   const def = typeof kpiDefinition === 'string'
     ? (KPI_SEMANTIC_DEFINITIONS[kpiDefinition] || { direction: 'neutral', varianceUnit: '%', decimals: 1 })
     : (kpiDefinition || { direction: 'neutral', varianceUnit: '%', decimals: 1 });
