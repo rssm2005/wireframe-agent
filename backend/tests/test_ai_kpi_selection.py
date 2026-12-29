@@ -159,7 +159,11 @@ def test_different_domains_fallback_attribution_and_privacy(monkeypatch):
     assert fb_resp.provider is None
     assert fb_resp.llm_isolation.data_rows_sent_to_llm == 0
     assert fb_resp.llm_isolation.prompt_contains_sample_records is False
-    assert all(k.source_measure in {"NetOrderValueInEUR", "OrderQuantity"} for k in fb_resp.kpis)
+    # Direct and derived KPIs use real measures; any other field may only be counted.
+    assert all(
+        k.source_measure in {"NetOrderValueInEUR", "OrderQuantity"} or k.aggregation == "COUNT_DISTINCT"
+        for k in fb_resp.kpis
+    )
 
     groq_payload = json.dumps({
         "kpis": [{"kpi_name": "Total PO Spend", "source_measure": "NetOrderValueInEUR", "aggregation": "SUM", "business_category": "Spend"}]

@@ -577,6 +577,40 @@ def derive_calculated_measures(model: ClassifiedModel) -> List[CalculatedMeasure
         require_quantity=True,
     )
 
+    cost_m = _find_measure_by_keywords(
+        measures,
+        include=("costamount", "cost amount", "costofgoods", "cost of goods", "cogs", "costofsales", "cost of sales"),
+        exclude=("center", "margin", "freight"),
+        require_currency=True,
+    )
+
+    # 0. Margin from revenue less cost when the view carries no margin measure
+    if not margin_m and revenue_m and cost_m and revenue_m.currency_field == cost_m.currency_field:
+        for name, formula, is_pct in (
+            ("Gross Margin %", f"((SUM({revenue_m.technical_name}) - SUM({cost_m.technical_name})) / SUM({revenue_m.technical_name})) * 100", True),
+            ("Gross Margin", f"SUM({revenue_m.technical_name}) - SUM({cost_m.technical_name})", False),
+        ):
+            seen_names.add(name.lower())
+            derived.append(
+                CalculatedMeasureDefinition(
+                    name=name,
+                    business_description=(
+                        f"{revenue_m.label} less {cost_m.label}" + (f", as a share of {revenue_m.label}." if is_pct else ".")
+                    ),
+                    formula=formula,
+                    required_source_fields=[revenue_m.technical_name, cost_m.technical_name],
+                    output_data_type="percentage" if is_pct else "currency",
+                    output_unit_or_currency="%" if is_pct else (revenue_m.unit or revenue_m.currency_field),
+                    aggregation_behavior="FORMULA",
+                    calculation_level="post_aggregation",
+                    validation_status="valid",
+                    is_percentage=is_pct,
+                    is_currency=not is_pct,
+                    primary_measure=revenue_m.technical_name,
+                    secondary_measure=cost_m.technical_name,
+                )
+            )
+
     # 1. Gross Margin % (weighted) when both monetary margin and revenue exist with matching currency semantics
     if margin_m and revenue_m and margin_m.technical_name != revenue_m.technical_name:
         same_currency = (
@@ -679,6 +713,26 @@ def derive_calculated_measures(model: ClassifiedModel) -> List[CalculatedMeasure
                     secondary_measure=doc_dim.technical_name,
                 )
             )
+
+    # 3b. Average Selling Price when revenue and a sold quantity exist
+    if revenue_m and sold_qty_m:
+        derived.append(
+            CalculatedMeasureDefinition(
+                name="Average Selling Price",
+                business_description=f"{revenue_m.label} per unit sold: SUM({revenue_m.label}) / SUM({sold_qty_m.label}).",
+                formula=f"SUM({revenue_m.technical_name}) / SUM({sold_qty_m.technical_name})",
+                required_source_fields=[revenue_m.technical_name, sold_qty_m.technical_name],
+                output_data_type="currency",
+                output_unit_or_currency=revenue_m.unit or revenue_m.currency_field,
+                aggregation_behavior="FORMULA",
+                calculation_level="post_aggregation",
+                validation_status="valid",
+                is_percentage=False,
+                is_currency=True,
+                primary_measure=revenue_m.technical_name,
+                secondary_measure=sold_qty_m.technical_name,
+            )
+        )
 
     # 4. Generic cross-domain ratio candidates (actual/target, exposure/limit, overdue/open)
     generic_pairs = [

@@ -18,6 +18,8 @@ from pydantic import BaseModel, Field
 from agents.cds_understanding import DataUnderstandingReport
 from agents.classifier import ClassifiedField, ClassifiedModel, ClassifiedRole, DimensionCategory
 from agents.kpi_recommender import LlmIsolationAudit
+from agents.synthetic_data import synthetic_sample_prompt
+from utils.field_semantics import time_granularity_from_name
 from clients.llm_client import AIExecutionTraceEntry, generate_recommendation_with_meta
 
 logger = logging.getLogger("filter_recommender")
@@ -263,7 +265,9 @@ def _metadata_fallback_filters(
 
         score = 60.0
         if cat == DimensionCategory.TIME:
-            score = 92.0
+            # Year and month drive the CY vs PY comparison; finer or coarser periods come later.
+            granularity = time_granularity_from_name(f.technical_name)
+            score = {"year": 90.0, "month": 88.0, "year_month": 82.0, "date": 78.0, "quarter": 74.0}.get(granularity or "", 76.0)
         elif cat == DimensionCategory.ORGANIZATION:
             score = 88.0
         elif cat == DimensionCategory.PARTNER:
@@ -300,7 +304,7 @@ def _metadata_fallback_filters(
 
         if _is_date_field(f):
             if not has_explicit_year:
-                candidates.append((93.0, {
+                candidates.append((96.0, {
                     "technicalFieldName": f.technical_name,
                     "displayLabel": "Year",
                     "description": f"Filter by calendar year derived from {f.label or f.technical_name}.",
@@ -314,7 +318,7 @@ def _metadata_fallback_filters(
                 }))
                 has_explicit_year = True
             if not has_explicit_month:
-                candidates.append((90.0, {
+                candidates.append((94.0, {
                     "technicalFieldName": f.technical_name,
                     "displayLabel": "Month",
                     "description": f"Filter by calendar month derived from {f.label or f.technical_name}.",
@@ -329,7 +333,19 @@ def _metadata_fallback_filters(
                 has_explicit_month = True
 
     candidates.sort(key=lambda x: x[0], reverse=True)
-    return [c[1] for c in candidates[: max_filters * 2]]
+    # Spread the filters over business areas: each further one of the same kind ranks lower.
+    seen_kinds: Dict[str, int] = {}
+    spread: List[Tuple[float, Dict[str, Any]]] = []
+    for score, cand in candidates:
+        kind = cand["filterCategory"]
+        spread.append((score - 7.0 * max(0, seen_kinds.get(kind, 0) - (1 if kind == "time" else 0)), cand))
+        seen_kinds[kind] = seen_kinds.get(kind, 0) + 1
+    spread.sort(key=lambda x: x[0], reverse=True)
+    out = []
+    for score, cand in spread[: max_filters * 2]:
+        cand["score"] = round(min(99.0, score), 1)
+        out.append(cand)
+    return out
 
 
 def _validate_and_normalize_filters(
@@ -509,10 +525,12 @@ def recommend_input_filters(
     max_filters: int = 6,
     prepared_context: Optional[Dict[str, Any]] = None,
     deadline_monotonic: Optional[float] = None,
+    synthetic_sample: Optional[Dict[str, Any]] = None,
+    ensure_minimum: int = 0,
 ) -> FilterRecommendationResponse:
     """
     Analyze ALL CDS dimensions and recommend the top 5-6 prioritized, non-overlapping filters.
-    Strictly metadata-only: zero sample/actual rows ever leave the backend.
+    Actual SAP rows never leave the backend; `synthetic_sample` holds generated records only.
     """
     all_dims = _collect_all_dimensions(model)
     if prepared_context is not None and isinstance(prepared_context.get("dimensions"), list):
@@ -551,6 +569,7 @@ def recommend_input_filters(
         "\"filterCategory\": ..., \"controlType\": ..., \"selectionMode\": ..., \"derivedFromDateField\": null|string, "
         "\"derivedGranularity\": null|\"year\"|\"month\", \"score\": 0-100, \"rationale\": ...}]}.\n\n"
         f"CDS Model Metadata:\n{context_json}"
+        + synthetic_sample_prompt(synthetic_sample)
     )
     prompt_hash = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
     isolation = LlmIsolationAudit(
@@ -579,6 +598,8 @@ def recommend_input_filters(
         )
         trace_entry.latency_ms = llm_res.latency_ms
         trace_entry.attempts = llm_res.attempts
+        if synthetic_sample and llm_res.attempts:
+            isolation.synthetic_rows_sent_to_llm = int(synthetic_sample["record_count"])
         trace_entry.fallback_used = llm_res.fallback_used
         trace_entry.skipped_due_to_circuit = bool(getattr(llm_res, "skipped_due_to_circuit", False))
         trace_entry.error_category = llm_res.error_category
@@ -592,7 +613,7 @@ def recommend_input_filters(
         trace_entry.provider_request_ms = float(getattr(llm_res, "provider_request_ms", 0.0) or 0.0)
         trace_entry.retry_delay_ms = float(getattr(llm_res, "retry_delay_ms", 0.0) or 0.0)
         trace_entry.provider_attempt_count = int(getattr(llm_res, "provider_attempt_count", 0) or 0)
-        llm_res_json = json.loads(llm_res.generated_text) if (llm_res.success and llm_res.generated_text) else None
+        llm_res_json = json.loads(re.sub(r"^```(?:json)?\s*|\s*```$", "", llm_res.generated_text.strip())) if (llm_res.success and llm_res.generated_text) else None
         if isinstance(llm_res_json, dict) and isinstance(llm_res_json.get("filters"), list) and llm_res_json["filters"]:
             raw_candidates = llm_res_json["filters"]
             actual_provider = llm_res.provider
@@ -625,6 +646,18 @@ def recommend_input_filters(
     if overlap_reasons:
         report.rejected_count += len(overlap_reasons)
         report.rejected_reasons.extend(overlap_reasons)
+
+    if generation_source != "metadata_fallback" and len(deduped) < ensure_minimum:
+        extra, _ = _validate_and_normalize_filters(
+            _metadata_fallback_filters(model, all_dims, understanding, max_filters=max_filters), model, all_dims, understanding
+        )
+        # LLM choices outrank the added ones, so the overlap check always keeps them.
+        for i, flt in enumerate(deduped):
+            flt.score = max(flt.score, 99.0 - i * 0.1)
+        for flt in extra:
+            flt.score = min(flt.score, 90.0)
+        merged, _ = _deduplicate_semantic_overlaps([*deduped, *extra])
+        deduped = merged[: max(ensure_minimum, len(deduped))]
 
     final_filters = deduped[:max_filters]
     report.accepted_count = len(final_filters)

@@ -65,6 +65,10 @@ def _infer_time_granularity(field: ClassifiedField) -> Optional[str]:
         return "year"
     if anns.get("Common.IsFiscalQuarter"):
         return "quarter"
+    if anns.get("Common.IsCalendarMonth"):
+        return "month"
+    if anns.get("Common.IsCalendarWeek"):
+        return "week"
     name_l = field.technical_name.lower()
     if "yearmonth" in name_l or ("year" in name_l and "month" in name_l):
         return "year_month"
@@ -138,7 +142,7 @@ def build_sanitized_cds_context(
             "role": d.role.value,
             "time_granularity": _infer_time_granularity(d),
         }
-        for d in [*model.time_dimensions, *model.dimensions]
+        for d in {x.technical_name: x for x in [*model.time_dimensions, *model.dimensions]}.values()
         if not d.is_hidden
     ]
     hierarchies: List[Dict[str, Any]] = [

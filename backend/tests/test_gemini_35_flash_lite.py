@@ -503,7 +503,7 @@ def test_kpi_timeout_does_not_exhaust_chart_stage_budget(monkeypatch):
 
     seen_deadlines = {}
 
-    def _fake_kpi(classified, tmin, tmax, ctx, deadline):
+    def _fake_kpi(classified, tmin, tmax, ctx, deadline, **_kw):
         seen_deadlines["kpi"] = deadline - time.monotonic()
         return KpiRecommendationResponse(
             model_id=classified.model_id,
@@ -520,11 +520,11 @@ def test_kpi_timeout_does_not_exhaust_chart_stage_budget(monkeypatch):
             ),
         )
 
-    def _fake_chart(classified, und, max_charts=5, prepared_context=None, deadline_monotonic=None):
+    def _fake_chart(classified, und, max_charts=5, prepared_context=None, deadline_monotonic=None, **_kw):
         seen_deadlines["chart"] = deadline_monotonic - time.monotonic()
         return []
 
-    def _fake_filter(classified, und, max_filters=6, prepared_context=None, deadline_monotonic=None):
+    def _fake_filter(classified, und, max_filters=6, prepared_context=None, deadline_monotonic=None, **_kw):
         seen_deadlines["filter"] = deadline_monotonic - time.monotonic()
         from agents.filter_recommender import FilterRecommendationResponse, FilterValidationReport
         return FilterRecommendationResponse(
@@ -584,7 +584,7 @@ def test_kpi_exception_does_not_cancel_chart_or_filter_and_concurrency_is_bounde
     def _boom_kpi(*_a, **_kw):
         raise RuntimeError("simulated KPI crash")
 
-    def _ok_chart(classified, und, max_charts=5, prepared_context=None, deadline_monotonic=None):
+    def _ok_chart(classified, und, max_charts=5, prepared_context=None, deadline_monotonic=None, **_kw):
         assert deadline_monotonic is not None and (deadline_monotonic - time.monotonic()) > 10.0
         return [
             ChartRecommendationItem(
@@ -602,7 +602,7 @@ def test_kpi_exception_does_not_cancel_chart_or_filter_and_concurrency_is_bounde
             )
         ]
 
-    def _ok_filter(classified, und, max_filters=6, prepared_context=None, deadline_monotonic=None):
+    def _ok_filter(classified, und, max_filters=6, prepared_context=None, deadline_monotonic=None, **_kw):
         assert deadline_monotonic is not None and (deadline_monotonic - time.monotonic()) > 5.0
         return FilterRecommendationResponse(
             model_id=classified.model_id,
@@ -637,7 +637,9 @@ def test_kpi_exception_does_not_cancel_chart_or_filter_and_concurrency_is_bounde
     assert resp.status_code == 200
     body = resp.json()
     assert body["generation_source"] == "error"
-    assert len(body["recommended_charts"]) == 1
+    # The LLM chart survives the KPI crash; anything after it is a labelled metadata top-up.
+    assert body["recommended_charts"][0]["chart_id"] == "ch_1"
+    assert all(c["selectionSource"] == "deterministic_fallback" for c in body["recommended_charts"][1:])
     assert len(body["recommended_filters"]) == 1
     assert body["llm_isolation"]["data_rows_sent_to_llm"] == 0
 

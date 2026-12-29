@@ -17,6 +17,8 @@ from __future__ import annotations
 import re
 from typing import Any, Dict, List, Optional, Tuple
 
+from utils.field_semantics import is_measure_like_name
+
 
 def strip_comments(ddl: str) -> str:
     """Strip // and /* */ comments while preserving '...' string literals and @Annotations."""
@@ -692,24 +694,7 @@ def parse_cds_ddl(ddl_text: str) -> Dict[str, Any]:
                 )
             )
             name_low = el_name.lower()
-            is_dim_suffix = name_low.endswith((
-                "currency", "unit", "uom", "code", "id", "key", "date", "year",
-                "month", "quarter", "band", "type", "status", "group", "name",
-                "text", "description", "flag", "indicator",
-            ))
-            is_measure_name = (
-                not is_key
-                and not is_dim_suffix
-                and any(
-                    tok in name_low
-                    for tok in (
-                        "amount", "amt", "quantity", "qty", "numberof", "count",
-                        "revenue", "sales", "margin", "profit", "cost", "tax",
-                        "discount", "price", "rate", "ratio", "balance", "value",
-                        "volume", "weight", "net", "gross", "target", "actual",
-                    )
-                )
-            )
+            is_measure_name = not is_key and is_measure_like_name(el_name)
 
             if any(v is not None for v in (currency_code, unit_of_measure, agg_default, exc_agg)) or is_columns_axis or is_numeric_expr or is_measure_name:
                 # Normalize leading '#' from ABAP CDS enum annotations (e.g. '#SUM' -> 'SUM')

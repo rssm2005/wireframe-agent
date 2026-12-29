@@ -40,7 +40,8 @@ def test_cds_status_endpoint():
 def test_active_and_deprecated_route_registration():
     import main
 
-    routes = {r.path for r in main.app.routes}
+    # The OpenAPI schema lists included routers in every FastAPI version.
+    routes = set(main.app.openapi()["paths"])
     expected_active = {
         "/health",
         "/api/v1/cds/status",

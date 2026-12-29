@@ -20,6 +20,7 @@ from typing import Any, Dict, List, Optional, Set
 from pydantic import BaseModel, Field
 
 from adapters.base import ExtractedModelMetadata, RawFieldMetadata, ModelRelationship
+from utils.field_semantics import dimension_category_from_name
 
 
 class ClassifiedRole(str, Enum):
@@ -425,6 +426,12 @@ def _classify_dimension_category(
         evidence.append(f"Relationship target '{field.source_relationship}' -> partner")
         return DimensionCategory.PARTNER, 0.88, evidence
 
+    # Standard SAP field name hint (used only when nothing above matched)
+    name_hint = dimension_category_from_name(field.technical_name)
+    if name_hint in ("geography", "organization", "product", "partner"):
+        evidence.append(f"Standard SAP field name '{field.technical_name}' suggests {name_hint} (weak signal)")
+        return DimensionCategory(name_hint), 0.70, evidence
+
     # 7. Document identifiers / keys
     if sem_obj in DOC_SEMANTIC_OBJECTS or field.is_key:
         if sem_obj in DOC_SEMANTIC_OBJECTS:
@@ -451,6 +458,10 @@ def _classify_dimension_category(
     if any(tok in desc_lower for tok in ("business partner", "customer account", "supplier", "vendor")):
         evidence.append("Description metadata suggests partner (weak signal)")
         return DimensionCategory.PARTNER, 0.65, evidence
+
+    if name_hint:
+        evidence.append(f"Standard SAP field name '{field.technical_name}' suggests {name_hint} (weak signal)")
+        return DimensionCategory(name_hint), 0.70, evidence
 
     return DimensionCategory.OTHER, 0.50, ["No domain-specific semantic annotation matched"]
 

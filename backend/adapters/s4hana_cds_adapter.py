@@ -22,6 +22,7 @@ import config
 from adapters.base import ExtractedModelMetadata, MetadataAdapter, ModelRelationship, ModelSummary, RawFieldMetadata
 from app.adt_client import SAPADTError, sap_adt_client
 from app.cds_parser import parse_cds_ddl
+from utils.field_semantics import TIME_ANNOTATION_BY_GRANULARITY, time_granularity_from_name
 
 
 CDS_SAMPLE_DIR = Path(__file__).resolve().parent.parent / "sample_models" / "cds"
@@ -256,9 +257,9 @@ class CDSConsumptionViewAdapter(MetadataAdapter):
             if d.get("isUnitOfMeasure"):
                 ann["Semantics.unitOfMeasure"] = True
                 ann["Common.IsUnit"] = True
-            low_name = d["name"].lower()
-            if "date" in low_name or "year" in low_name or "month" in low_name:
-                ann["Common.IsCalendarDate"] = True
+            granularity = time_granularity_from_name(d["name"])
+            if granularity:
+                ann[TIME_ANNOTATION_BY_GRANULARITY[granularity]] = True
 
             fields.append(RawFieldMetadata(
                 technical_name=d["name"],

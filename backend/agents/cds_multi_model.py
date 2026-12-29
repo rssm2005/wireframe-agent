@@ -10,6 +10,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import json
 import logging
+import re
 from typing import Any, Dict, List, Optional, Set, Tuple
 import uuid
 from pydantic import BaseModel, Field
@@ -49,10 +50,13 @@ from agents.business_naming import (
 from agents.calculated_measures import derive_calculated_measures
 from agents.cds_understanding import DataUnderstandingReport
 from agents.classifier import Additivity, ClassifiedModel, ClassifiedRole, DimensionCategory
-from agents.kpi_recommender import KpiRecommendation
+from agents.kpi_recommender import KpiRecommendation, _kpi_priority
 from agents.kpi_scoring import CustomKpiInput, KPIDefinitionValidator
 from agents.sac_blueprint_generator import SACBlueprintGenerator
 from agents.wireframe_builder import DashboardFilterSpec, WireframeResponse
+from agents.cds_metadata_context import _infer_time_granularity
+from agents.synthetic_data import synthetic_sample_prompt
+from utils.field_semantics import is_sensitive_name
 from clients.llm_client import AIExecutionTraceEntry, generate_recommendation_with_meta
 from utils.sac_visualization_registry import (
     DISALLOWED_OR_ALIAS_REMAPS,
@@ -167,6 +171,7 @@ class ChartRecommendationService:
         max_charts: int = 6,
         prepared_context: Optional[Dict[str, Any]] = None,
         deadline_monotonic: Optional[float] = None,
+        synthetic_sample: Optional[Dict[str, Any]] = None,
     ) -> List[ChartRecommendationItem]:
         self.last_execution_traces = []
         chart_trace = AIExecutionTraceEntry(component_name="chart_recommendations", status="fallback")
@@ -242,7 +247,7 @@ class ChartRecommendationService:
                         "cardinality": prof_dims[d.technical_name].cardinality if d.technical_name in prof_dims else None,
                         "uniqueness_ratio": prof_dims[d.technical_name].uniqueness_ratio if d.technical_name in prof_dims else None,
                     }
-                    for d in [*model.time_dimensions, *model.dimensions] if not d.is_hidden
+                    for d in dim_map.values()
                 ],
                 "allowed_sac_chart_types": sorted(
                     ct for ct in (cap_reg.get("implemented_ids") or SAC_VERIFIED_WIDGETS.keys())
@@ -285,6 +290,8 @@ class ChartRecommendationService:
                 "8. Write specific, executive-ready `businessTitle`s communicating the business question or insight "
                 "(e.g., 'Revenue Contribution by Product Category', 'Monthly Collection Performance', 'Customers with Highest Outstanding Receivables'). "
                 "Avoid generic titles like 'Sales by Category', 'Data Overview', or 'Amount Analysis'.\n"
+                "Charts with a time dimension or a category show the current year next to the prior year, with growth %. "
+                "Use the synthetic sample, when present, to avoid dimensions with one value or with too many values.\n"
                 "9. Return ONLY valid JSON: {\"business_process_summary\": ..., \"target_audience\": ..., \"charts\": [{"
                 "\"analytical_question\": ..., \"business_objective\": ..., \"businessTitle\": ..., \"businessDescription\": ..., "
                 "\"business_purpose\": ..., \"chart_type\": ..., \"measure\": ..., \"secondary_measure\": null|string, "
@@ -293,13 +300,17 @@ class ChartRecommendationService:
                 "\"story_layer\": \"primary\"|\"supporting\", \"selection_reason\": ..., "
                 "\"expected_insight\": ..., \"alternativeVisualizations\": [...]}]}."
             )
+            chart_prompt = (
+                f"Sanitized CDS Metadata (0 data rows from SAP):\n{json.dumps(meta_ctx, indent=2)}"
+                + synthetic_sample_prompt(synthetic_sample)
+            )
             llm_res = generate_recommendation_with_meta(
                 sys_p,
-                f"Sanitized CDS Metadata (0 data rows):\n{json.dumps(meta_ctx, indent=2)}",
+                chart_prompt,
                 deadline_monotonic=deadline_monotonic,
             ) if deadline_monotonic is not None else generate_recommendation_with_meta(
                 sys_p,
-                f"Sanitized CDS Metadata (0 data rows):\n{json.dumps(meta_ctx, indent=2)}",
+                chart_prompt,
             )
             chart_trace.latency_ms = llm_res.latency_ms
             chart_trace.attempts = llm_res.attempts
@@ -705,6 +716,143 @@ class ChartRecommendationService:
             "message": shortfall_msg,
         }
         return final_llm
+
+    def top_up_from_metadata(
+        self,
+        charts: List[ChartRecommendationItem],
+        model: ClassifiedModel,
+        target_count: int = 5,
+        cardinality: Optional[Dict[str, int]] = None,
+    ) -> List[ChartRecommendationItem]:
+        """
+        Fill a short LLM answer up to `target_count` with charts built from metadata.
+
+        LLM charts are kept and stay first. Added charts carry
+        `selectionSource="deterministic_fallback"` so the UI can tell them apart.
+        Follows the reference deck: trend and ranking on row 1; mix, volume and a second
+        breakdown on row 2. `cardinality` holds distinct values per dimension.
+        """
+        if len(charts) >= target_count:
+            return charts
+        card = cardinality or {}
+        measures = [
+            m for m in model.measures
+            if not m.is_hidden and m.kpi_suitable and m.additivity != Additivity.NON_ADDITIVE
+        ]
+        if not measures:
+            return charts
+        measures.sort(key=_kpi_priority, reverse=True)
+        main = measures[0]
+        volume = next((m for m in measures if m.semantic_type == "quantity"), None)
+        second = next((m for m in measures[1:] if m is not volume), None) or volume or main
+        third = volume or second
+
+        time_dims = [d for d in model.time_dimensions if not d.is_hidden]
+        order = {"year_month": 0, "month": 1, "date": 2, "quarter": 3, "week": 4, "year": 5}
+        time_dims.sort(key=lambda d: order.get(_infer_time_granularity(d) or "", 6))
+        kinds = [
+            DimensionCategory.ORGANIZATION, DimensionCategory.PRODUCT, DimensionCategory.PARTNER,
+            DimensionCategory.GEOGRAPHY, DimensionCategory.STATUS, DimensionCategory.OTHER,
+        ]
+
+        def rank(d) -> Tuple[int, int, int]:
+            n = card.get(d.technical_name, 5)
+            readable = bool(re.search(r"name|description|text", d.technical_name, re.IGNORECASE))
+            grouped = bool(re.search(r"group|category|region|office|segment", d.technical_name, re.IGNORECASE))
+            return (0 if 3 <= n <= 12 else 1, 0 if grouped else 1, 0 if readable else 1)
+
+        by_kind: Dict[Any, List[Any]] = {}
+        for d in model.dimensions:
+            if d.is_hidden or d.dimension_category not in kinds or is_sensitive_name(d.technical_name, d.label):
+                continue
+            if not 2 <= card.get(d.technical_name, 5) <= 40:
+                continue
+            by_kind.setdefault(d.dimension_category, []).append(d)
+        for ds in by_kind.values():
+            ds.sort(key=rank)
+        # One dimension of each kind in turn, so five charts show five different angles.
+        ring = [ds[i] for i in range(12) for k in kinds if i < len(ds := by_kind.get(k, []))]
+
+        used_dims = {d for c in charts for d in c.dimensions}
+        used_types = {c.chart_type for c in charts}
+        used_pairs = {(c.measure, tuple(c.dimensions)) for c in charts}
+        plans: List[Tuple[str, Any, Any, Any]] = []
+        if time_dims and not any(d.technical_name in used_dims for d in time_dims):
+            plans.append(("time_series", main, time_dims[0], None))
+        free = [d for d in ring if d.technical_name not in used_dims]
+        donut_dim = None
+        if not used_types & {"donut", "pie"}:
+            small = [d for d in free if 2 <= card.get(d.technical_name, 5) <= 6]
+            donut_dim = next((d for d in small if re.search(r"channel|segment|group", d.technical_name, re.IGNORECASE)), None) or next(
+                (d for d in small if d is not (free[0] if free else None)), None
+            )
+        bars = [d for d in free if d is not donut_dim]
+        if bars:
+            plans.append(("bar_column", main, bars[0], None))
+        if donut_dim is not None:
+            plans.append(("donut", main, donut_dim, None))
+        if len(bars) > 1:
+            plans.append(("bar_column", second, bars[1], None))
+        if len(bars) > 2:
+            same_currency = second is not main and self._check_pair_currency_compatibility(main, second, model) is None
+            pair = second if same_currency and second.semantic_type == main.semantic_type == "currency" else None
+            plans.append(("combination_column_line" if pair else "bar_column", main if pair else third, bars[2], pair))
+        # Models with few dimensions: reuse them with another measure rather than leave a gap.
+        for m in (second, third, main, *measures[2:6]):
+            plans.extend(("time_series", m, d, None) for d in time_dims[:1])
+            plans.extend(("bar_column", m, d, None) for d in ring)
+
+        out = list(charts)
+        for chart_type, m, d, sec in plans:
+            if len(out) >= target_count:
+                break
+            pair_key = (m.technical_name, (d.technical_name,))
+            if pair_key in used_pairs:
+                continue
+            used_pairs.add(pair_key)
+            resolved_type, _, _ = resolve_sac_chart_type(
+                chart_type, has_time=d.dimension_category == DimensionCategory.TIME, dim_count=1,
+                measure_count=2 if sec else 1, semantic_type=m.semantic_type,
+            )
+            sac_def = SAC_VERIFIED_WIDGETS.get(resolved_type)
+            agg = (m.aggregation or "SUM").upper()
+            title, desc = build_deterministic_chart_title(m, d, resolved_type, agg, sec)
+            out.append(ChartRecommendationItem(
+                chart_id=f"ch_{model.model_id.lower()}_{len(out) + 1}",
+                source_model_id=model.model_id,
+                source_model_name=model.display_name,
+                chart_type=resolved_type,
+                sac_display_name=sac_def.sac_name if sac_def else resolved_type,
+                measure=m.technical_name,
+                secondary_measure=sec.technical_name if sec else None,
+                dimensions=[d.technical_name],
+                aggregation=agg,
+                title=title,
+                businessTitle=title,
+                businessDescription=desc,
+                technicalMeasureName=m.technical_name,
+                technicalDimensionName=d.technical_name,
+                analytical_question=desc,
+                business_purpose=desc,
+                business_interpretation=desc,
+                sac_notes=sac_def.notes if sac_def else "Verified native SAC widget.",
+                selectionSource="deterministic_fallback",
+            ))
+        for idx, item in enumerate(out):
+            item.story_layer = "primary" if idx < 2 else "supporting"
+            item.col_span = 6 if idx < 2 else 4
+        added = len(out) - len(charts)
+        if added:
+            diag = dict(getattr(self, "last_rejection_diagnostics", None) or {})
+            diag.update({
+                "supplemented_count": added,
+                "final_count": len(out),
+                "llm_chart_count": len(charts),
+                "topup_message": f"{added} of {len(out)} charts were built from CDS metadata because the LLM returned {len(charts)} valid chart(s).",
+                "diversity": self.compute_chart_diversity_score(out),
+            })
+            self.last_rejection_diagnostics = diag
+        return out
 
     @staticmethod
     def _check_pair_currency_compatibility(m_obj, sec_obj, model: ClassifiedModel) -> Optional[str]:

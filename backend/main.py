@@ -1,4 +1,5 @@
 import asyncio
+import copy
 from contextlib import asynccontextmanager
 import hashlib
 import hmac
@@ -41,6 +42,7 @@ from agents.cds_data_service import (
     LlmDataSharingPolicy,
     DataLineageSummary,
 )
+from agents.synthetic_data import build_synthetic_llm_sample, to_number
 from agents.cds_understanding import CDSDataUnderstandingEngine
 from agents.kpi_scoring import (
     KPIRecommendationScorer,
@@ -275,28 +277,10 @@ async def cds_analyze_single_model(req: CDSAnalyzeModelRequest):
         )
     actual_rows = _align_rows_to_model(actual_rows, classified)
     privacy_report = cds_preview_service.apply_privacy_policy(actual_rows, classified, policy)
-    synthetic_rows = cds_synth_generator.generate_from_actual(
-        actual_rows, classified, count=req.synthetic_count, seed=req.seed
-    )
+    synthetic_rows, lineage = _build_synthetic_rows(actual_rows, classified, req, origin, is_live, fetch_note)
     exploratory_rows = [*actual_rows, *synthetic_rows]
-
-    lineage = DataLineageSummary(
-        actual_count=len(actual_rows),
-        synthetic_count=len(synthetic_rows),
-        total_exploratory_count=len(exploratory_rows),
-        data_origin=origin,
-        is_live_sap=is_live,
-        seed=req.seed,
-        actual_disclaimer=(
-            f"LIVE SAP S/4HANA DATA — {len(actual_rows)} actual records retrieved via OData."
-            if is_live and not fetch_note
-            else fetch_note or f"0 actual records retrieved for {classified.model_id}."
-        ),
-        synthetic_disclaimer=(
-            f"{len(synthetic_rows)} synthetic records generated locally from profiled {len(actual_rows)}-row distributions for layout/chart testing. "
-            "NEVER present synthetic rows as actual SAP business results."
-        ),
-    )
+    # Only generated records, with neutral codes, are prepared for the LLM.
+    synthetic_sample = build_synthetic_llm_sample(synthetic_rows, classified) if synthetic_rows else None
 
     columns = [
         {
@@ -326,18 +310,23 @@ async def cds_analyze_single_model(req: CDSAnalyzeModelRequest):
     chart_deadline = time.monotonic() + max(1.0, float(getattr(config, "CHART_LLM_DEADLINE_SECONDS", 30.0)))
     filter_deadline = time.monotonic() + max(1.0, float(getattr(config, "FILTER_LLM_DEADLINE_SECONDS", 20.0)))
 
+    # Per-request copy: the service keeps diagnostics on itself, and models are analyzed in parallel.
+    chart_service = copy.copy(cds_chart_recommender)
+
     def _timed_kpis():
         t0 = time.perf_counter()
         res = recommend_kpis(
             classified, 5, 6, shared_cds_context, kpi_deadline,
+            synthetic_sample=synthetic_sample, ensure_minimum=True,
         )
         return res, round((time.perf_counter() - t0) * 1000, 1)
 
     def _timed_charts():
         t0 = time.perf_counter()
-        res = cds_chart_recommender.recommend(
+        res = chart_service.recommend(
             classified, understanding, max_charts=5,
             prepared_context=shared_cds_context, deadline_monotonic=chart_deadline,
+            synthetic_sample=synthetic_sample,
         )
         return res, round((time.perf_counter() - t0) * 1000, 1)
 
@@ -346,6 +335,7 @@ async def cds_analyze_single_model(req: CDSAnalyzeModelRequest):
         res = recommend_input_filters(
             classified, understanding, 6,
             prepared_context=shared_cds_context, deadline_monotonic=filter_deadline,
+            synthetic_sample=synthetic_sample, ensure_minimum=5,
         )
         return res, round((time.perf_counter() - t0) * 1000, 1)
 
@@ -377,7 +367,12 @@ async def cds_analyze_single_model(req: CDSAnalyzeModelRequest):
     else:
         kpi_resp, kpi_recommendation_ms = kpi_outcome
 
-    scored_kpis = cds_kpi_scorer.score_all(kpi_resp.kpis, classified, understanding, actual_rows)
+    # Keep the recommended order (headline figure first); the score is shown, not used to reorder.
+    kpi_order = {k.kpi_id: i for i, k in enumerate(kpi_resp.kpis)}
+    scored_kpis = sorted(
+        cds_kpi_scorer.score_all(kpi_resp.kpis, classified, understanding, actual_rows),
+        key=lambda s: kpi_order.get(s.kpi.kpi_id, len(kpi_order)),
+    )
 
     if isinstance(chart_outcome, Exception):
         console.print(f"[bold red]Chart recommendation failed for {classified.model_id}:[/bold red] {chart_outcome}")
@@ -385,6 +380,15 @@ async def cds_analyze_single_model(req: CDSAnalyzeModelRequest):
         chart_recommendation_ms = 0.0
     else:
         recommended_charts, chart_recommendation_ms = chart_outcome
+    recommended_charts = chart_service.top_up_from_metadata(
+        recommended_charts,
+        classified,
+        target_count=5,
+        cardinality={
+            f.technical_name: len({str(r.get(f.technical_name)) for r in synthetic_rows})
+            for f in classified.dimensions
+        } if synthetic_rows else None,
+    )
 
     filter_status = "ok"
     filter_error = None
@@ -428,7 +432,7 @@ async def cds_analyze_single_model(req: CDSAnalyzeModelRequest):
     ai_execution_trace = []
     if getattr(kpi_resp, "execution_trace", None) is not None:
         ai_execution_trace.append(kpi_resp.execution_trace.model_dump())
-    for tr in getattr(cds_chart_recommender, "last_execution_traces", []) or []:
+    for tr in getattr(chart_service, "last_execution_traces", []) or []:
         ai_execution_trace.append(tr.model_dump())
     if not isinstance(filter_outcome, Exception) and getattr(filter_resp, "execution_trace", None) is not None:
         ai_execution_trace.append(filter_resp.execution_trace.model_dump())
@@ -458,8 +462,15 @@ async def cds_analyze_single_model(req: CDSAnalyzeModelRequest):
         "shared_context_field_count": len(shared_cds_context["measures"]) + len(shared_cds_context["dimensions"]),
     }
 
+    synthetic_rows_sent = (
+        synthetic_sample["record_count"]
+        if synthetic_sample and any(int(t.get("attempts") or 0) > 0 for t in ai_execution_trace)
+        else 0
+    )
+
     return {
         "model_id": classified.model_id,
+        "llm_data_sharing": {"actual_rows_sent": 0, "synthetic_rows_sent": synthetic_rows_sent},
         "package": pkg.model_dump(),
         "classified_model": classified.model_dump(),
         "columns": columns,
@@ -484,7 +495,7 @@ async def cds_analyze_single_model(req: CDSAnalyzeModelRequest):
         "kpi_count_rationale": getattr(kpi_resp, "count_rationale", None),
         "recommendation_count_status": getattr(kpi_resp, "recommendation_count_status", "target_met"),
         "kpi_validation": kpi_resp.validation.model_dump(),
-        "chart_diagnostics": getattr(cds_chart_recommender, "last_rejection_diagnostics", {}),
+        "chart_diagnostics": getattr(chart_service, "last_rejection_diagnostics", {}),
         "llm_concurrency": get_llm_concurrency_stats(),
         "llm_usage_summary": llm_usage_summary,
         "ai_execution_trace": ai_execution_trace,
@@ -595,6 +606,29 @@ cds_custom_kpi_service = CustomKPIService()
 sac_blueprint_generator = SACBlueprintGenerator()
 
 
+def _build_synthetic_rows(actual_rows, classified, req, origin, is_live, fetch_note):
+    """Generate the synthetic records for one model and describe where every row came from."""
+    synthetic_rows = cds_synth_generator.generate_from_actual(
+        actual_rows, classified, count=req.synthetic_count, seed=req.seed, allow_metadata_only=True
+    )
+    if actual_rows:
+        actual_note = fetch_note or f"{len(actual_rows)} actual records read live from SAP S/4HANA."
+        synth_note = f"{len(synthetic_rows)} synthetic records generated from {len(actual_rows)} actual records for layout and chart design. "
+    else:
+        actual_note = fetch_note or f"SAP returned no records for {classified.model_id}."
+        synth_note = f"{len(synthetic_rows)} synthetic records generated from metadata alone, because no actual records were available. "
+    return synthetic_rows, DataLineageSummary(
+        actual_count=len(actual_rows),
+        synthetic_count=len(synthetic_rows),
+        total_exploratory_count=len(actual_rows) + len(synthetic_rows),
+        data_origin=origin,
+        is_live_sap=is_live and bool(actual_rows),
+        seed=req.seed,
+        actual_disclaimer=actual_note,
+        synthetic_disclaimer=synth_note + "NEVER present synthetic rows as actual SAP business results.",
+    )
+
+
 def _align_rows_to_model(rows: List[Dict[str, Any]], classified_model) -> List[Dict[str, Any]]:
     """Align SAP ADT uppercase column keys to canonical CDS field names and coerce measure numbers."""
     canon_by_lower = {f.technical_name.lower(): f.technical_name for f in classified_model.fields}
@@ -606,11 +640,8 @@ def _align_rows_to_model(rows: List[Dict[str, Any]], classified_model) -> List[D
         out: Dict[str, Any] = {}
         for k, v in r.items():
             canon_k = canon_by_lower.get(str(k).lower(), k)
-            if canon_k in measure_names and isinstance(v, str) and v.strip() != "":
-                try:
-                    v = float(v.strip())
-                except ValueError:
-                    pass
+            if canon_k in measure_names and isinstance(v, str) and (num := to_number(v)) is not None:
+                v = num
             out[canon_k] = v
         aligned.append(out)
     return aligned
@@ -654,11 +685,8 @@ async def _retrieve_live_actuals(
             if isinstance(r, dict):
                 for col in numeric_cols:
                     val = r.get(col)
-                    if isinstance(val, str) and val.strip() != "":
-                        try:
-                            r[col] = float(val.strip())
-                        except ValueError:
-                            pass
+                    if isinstance(val, str) and (num := to_number(val)) is not None:
+                        r[col] = num
                 r["__lineage"] = "actual"
         return rows, "live_s4hana_adt", True, None
     except SAPADTError as exc:
@@ -718,28 +746,8 @@ async def cds_extract_data(req: CDSDataExtractionRequest):
     )
     actual_rows = _align_rows_to_model(actual_rows, classified)
     privacy_report = cds_preview_service.apply_privacy_policy(actual_rows, classified, policy)
-    synthetic_rows = cds_synth_generator.generate_from_actual(
-        actual_rows, classified, count=req.synthetic_count, seed=req.seed
-    )
+    synthetic_rows, lineage = _build_synthetic_rows(actual_rows, classified, req, origin, is_live, fetch_note)
     exploratory_rows = [*actual_rows, *synthetic_rows]
-
-    lineage = DataLineageSummary(
-        actual_count=len(actual_rows),
-        synthetic_count=len(synthetic_rows),
-        total_exploratory_count=len(exploratory_rows),
-        data_origin=origin,
-        is_live_sap=is_live,
-        seed=req.seed,
-        actual_disclaimer=(
-            f"LIVE SAP S/4HANA DATA — {len(actual_rows)} actual records retrieved via OData."
-            if is_live and not fetch_note
-            else fetch_note or f"0 actual records retrieved for {classified.model_id}."
-        ),
-        synthetic_disclaimer=(
-            f"{len(synthetic_rows)} synthetic records generated locally from profiled {len(actual_rows)}-row distributions for layout/chart testing. "
-            "NEVER present synthetic rows as actual SAP business results."
-        ),
-    )
 
     columns = [
         {
