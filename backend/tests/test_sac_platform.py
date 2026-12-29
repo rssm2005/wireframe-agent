@@ -94,7 +94,7 @@ def test_capability_registry_distinguishes_implemented_and_planned():
     assert "bar_column" in reg["implemented_ids"]
     assert "donut" in reg["implemented_ids"]
     assert "table" in reg["implemented_ids"]
-    assert "waterfall" in reg["planned_ids"]
+    assert "waterfall" in reg["implemented_ids"] and "bubble" in reg["planned_ids"]
     assert "treemap" in reg["planned_ids"]
     assert "cross_tab" in reg["planned_ids"]
     assert set(reg["implemented_ids"]).isdisjoint(set(reg["planned_ids"]))

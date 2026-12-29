@@ -245,3 +245,72 @@ export function monthRangeLabel(split, periodFields) {
   const hi = MONTHS[Math.max(...months) - 1];
   return lo === hi ? lo : `${lo} - ${hi}`;
 }
+
+const inBucket = (rows, field, raws) => {
+  const wanted = new Set(raws);
+  return rows.filter((r) => wanted.has(text(r?.[field])));
+};
+
+/** One measure by two dimensions, for the heat map and for stacks. cells[row][col] = { value, prior }. */
+export function buildMatrixView({ split, rowDim, colDim, aggregate, maxRows = 6, maxCols = 6 }) {
+  const rowView = buildChartView({ split, dimension: rowDim, aggregate, limit: maxRows });
+  const colView = buildChartView({ split, dimension: colDim, aggregate, limit: maxCols });
+  const value = (rows) => (rows.length ? round(aggregate(rows)) : null);
+  const cells = rowView.rawValues.map((rowRaws) => {
+    const [cur, pri] = [split.current, split.prior].map((rows) => inBucket(rows, rowDim, rowRaws));
+    return colView.rawValues.map((colRaws) => ({
+      value: value(inBucket(cur, colDim, colRaws)), prior: value(inBucket(pri, colDim, colRaws)),
+    }));
+  });
+  return { rows: rowView.labels, cols: colView.labels, colRaws: colView.rawValues, colTotals: colView.current, cells, rowView, colView };
+}
+
+/** Columns split by a second dimension: its largest members and "Other", so every column adds up to its total. */
+export function buildStackView({ split, dimension, stackBy, aggregate, limit = 6, parts = 4 }) {
+  const m = buildMatrixView({ split, rowDim: stackBy, colDim: dimension, aggregate, maxRows: parts, maxCols: limit });
+  const series = m.rows.map((name, i) => ({ name, values: m.cells[i].map((c) => c.value) }));
+  if (m.rowView.total > m.rowView.shown) {
+    series.push({
+      name: 'Other',
+      values: m.colTotals.map((t, c) => (t === null ? null : round(t - series.reduce((a, s) => a + (s.values[c] ?? 0), 0)))),
+    });
+  }
+  return { ...m.colView, series };
+}
+
+/**
+ * Bridge from the prior year total to the current one: which members added and which took away.
+ * Without a prior year the members build up the total. Each step runs `from` -> `to`.
+ */
+export function buildBridgeView({ split, dimension, aggregate, limit = 5, name = '', growthOptions = {} }) {
+  const all = buildChartView({ split, dimension, aggregate, limit: Infinity });
+  const items = all.labels.map((label, i) => ({
+    label, raw: all.rawValues[i], change: (all.current[i] ?? 0) - (all.hasPrior ? all.prior[i] ?? 0 : 0),
+  })).sort((a, b) => Math.abs(b.change) - Math.abs(a.change));
+  // "Other (1)" would say less than the name itself.
+  const cut = items.length > limit + 1 ? limit : items.length;
+  const rest = items.slice(cut);
+  const shown = items.slice(0, cut).sort((a, b) => b.change - a.change);
+  if (rest.length) shown.push({ label: `Other (${rest.length})`, raw: rest.flatMap((r) => r.raw), change: rest.reduce((a, r) => a + r.change, 0) });
+
+  const sum = (list) => list.reduce((a, v) => a + (v ?? 0), 0);
+  let level = all.hasPrior ? sum(all.prior) : 0;
+  const steps = all.hasPrior ? [{ label: split.pyLabel, kind: 'prior', from: 0, to: round(level), raw: [] }] : [];
+  shown.forEach(({ label, raw, change }) => {
+    // Whether more is good depends on the measure: rising costs are not favourable.
+    const { status } = growth(name, level + change, level, growthOptions);
+    steps.push({ label, kind: 'change', from: round(level), to: round(level + change), change: round(change), status, raw });
+    level += change;
+  });
+  steps.push({ label: split.cyLabel, kind: 'current', from: 0, to: round(sum(all.current)), raw: [] });
+
+  // Changes are small beside the totals, so the scale may start above zero; the card says so.
+  const levels = steps.flatMap((s) => (s.kind === 'change' ? [s.from, s.to] : [s.to]));
+  const [low, high] = [Math.min(...levels), Math.max(...levels)];
+  let start = 0;
+  if (all.hasPrior && low > 0 && high - low < low * 0.5) {
+    const unit = 10 ** Math.floor(Math.log10(high - low || low));
+    start = Math.max(0, Math.floor((low - (high - low) * 0.6) / unit) * unit);
+  }
+  return { steps, start, hasPrior: all.hasPrior, labels: steps.map((s) => s.label), rawValues: steps.map((s) => s.raw) };
+}

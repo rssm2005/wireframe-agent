@@ -295,22 +295,31 @@ class ChartRecommendationService:
                 "(a) performance & target achievement, (b) historical trends & growth, (c) financial performance, "
                 "(d) operational efficiency, (e) delays/overdue items & bottlenecks, (f) customer/supplier/product performance, "
                 "(g) risk & exception monitoring, (h) geographic/organizational performance.\n"
-                "3. Select chart types strictly by the business question AND aim for a DIVERSE 5-chart visualization mix "
-                "when the CDS metadata supports it (avoid defaulting to mostly `bar_column`; target at most 2 charts of the same family):\n"
-                "   - (1) Time-series trend -> `line`, `area`, or `time_series` (requires a time dimension)\n"
-                "   - (2) Category comparison / ranking -> `bar_column` (low-cardinality or top-N categorical dimension)\n"
-                "   - (3) Part-to-whole composition (<=5 categories, non-time) -> `donut` or `pie`\n"
-                "   - (4) Multi-measure comparison -> `combination_column_line` or `stacked_bar_column` (compatible units/currencies)\n"
-                "   - (5) Advanced analytical relationship -> `scatterplot` (2 numeric measures, non-time dim), `heat_map` (2 categorical dims), "
-                "`waterfall` (sequential contributions), or `bullet` (actual vs target)\n"
-                "   - Do NOT force a chart type if the metadata does not support its required measures/dimensions.\n"
-                "   - NEVER use `scatterplot` on a time dimension or `donut`/`pie` on a time dimension or for rankings.\n"
-                "   - NEVER normalize independent monetary measures into a 100% stacked bar!\n"
+                "3. For each question first pick the measure and dimension(s), then the chart type that fits THEM best. Look at whether a "
+                "dimension is time, its cardinality bucket, how many dimensions and measures the question needs, and the measure's aggregation:\n"
+                "   - `line` / `area`: one measure over time. `combination_column_line`: two measures over time or per category.\n"
+                "   - `heat_map`: where or when a measure is high or low across EXACTLY 2 dimensions, e.g. region x month or channel x "
+                "product line. Return both in `dimensions`; both with low or medium cardinality.\n"
+                "   - `waterfall`: which members of ONE non-time dimension raised or lowered the total from prior year to current year. "
+                "SUM measures only.\n"
+                "   - `donut` or `pie`: share of a total for ONE low-cardinality dimension (2-6 values), non-time, SUM measures only. "
+                "`pie` for 2-4 values, `donut` for more. At most one of the two per dashboard, unless the metadata offers little else.\n"
+                "   - `stacked_bar_column` / `stacked_area`: how parts make up each month or category. EXACTLY 2 dimensions, the one with "
+                "fewer values second; SUM measures only. `stacked_area` needs a time dimension first.\n"
+                "   - `scatterplot`: relationship of 2 measures across customers, products or other entities; `measure` and "
+                "`secondary_measure`, never on time.\n"
+                "   - `bullet`: actual against target, plan or budget. Only if the metadata has such a target field; put it in `secondary_measure`.\n"
+                "   - `bar_column`: ranking or comparison of one measure by one dimension.\n"
+                "   VARIETY: use a different chart type for each chart wherever the metadata supports it, at least 4 different types on "
+                "a dashboard of 5, and not more than one plain `bar_column`. With 2 suitable dimensions include a `heat_map`; with a SUM measure "
+                "that has a prior year include a `waterfall`. Do NOT force a type whose measures or dimensions are missing.\n"
+                "   NEVER use `donut`, `pie`, `waterfall` or `scatterplot` on a time dimension, or `donut`/`pie` for rankings. "
+                "Never stack independent monetary measures into 100%.\n"
                 "4. DASHBOARD-LEVEL REVIEW (evaluate all 5 charts collectively before returning):\n"
                 "   - Ensure the 5 charts answer 5 DISTINCT business questions using diverse chart types and diverse dimensions.\n"
                 "   - At most 2 charts from the same basic visualization family (e.g., comparison, trend, distribution, relationship) "
                 "unless metadata genuinely limits valid alternatives.\n"
-                "   - Never use `area` when fill implies misleading cumulation, or `waterfall` without sequential contributions.\n"
+                "   - Never use `area` when fill implies misleading cumulation.\n"
                 "5. STRICT TABLE EXCLUSION: NEVER recommend `table`, `scorecard`, or `reconciliation_table` inside the 5 analytical chart positions.\n"
                 "6. CUSTOMER-FACING DIMENSIONS: Prefer human-readable name/description dimensions (e.g., customer name, organization description, product description) over opaque technical IDs/codes whenever available in the metadata. NEVER use UUIDs or document numbers as primary chart dimensions.\n"
                 "7. Enforce compatible currencies and aggregations (never SUM non-additive measures, never mix incompatible currencies).\n"
@@ -318,6 +327,8 @@ class ChartRecommendationService:
                 "   - Lead with the measure, followed by the dimension (e.g., 'Sales Revenue by Region', 'Gross Margin by Product Category', "
                 "'Sales Revenue by Customer', 'Cost of Goods Sold by Material Group').\n"
                 "   - For time-based charts, use 'Monthly', 'Quarterly', or 'Yearly' (e.g., 'Monthly Net Sales Performance', 'Gross Margin by Year').\n"
+                "   - A `waterfall` title says what changed ('Change in Net Sales by Product Line'); a chart with 2 dimensions names both "
+                "('Net Sales by Region and Month').\n"
                 "   - Avoid generic titles like 'Performance Analysis' or 'Data Distribution', raw CDS field names, or invented meanings.\n"
                 "   - The reader is a customer who has never seen SAP. Use everyday business words: 'Customer' not 'Sold-to Party', "
                 "'Product Line' not 'Material Group' or 'Hierarchy L1', 'Sales Region' not 'Sales Organization', 'Net Sales' not 'Net Amount'. "
@@ -443,20 +454,14 @@ class ChartRecommendationService:
                         if compat is not None:
                             rejected_reasons.append({"title": cand_label, "reason": compat})
                             continue
+                    raw_type, dims_list = self._fit_chart_type(raw_type, m_obj, sec_id, dims_list, dim_map, prof_dims, llm_donut_used, _is_meaningless_chart_dim)
                     sig = (m_id, sec_id or "", tuple(dims_list))
                     if sig in llm_seen:
                         rejected_reasons.append({"title": cand_label, "reason": f"duplicate_signature:{m_id}:{sec_id or ''}:{dims_list}"})
                         continue
                     llm_seen.add(sig)
-                    dp_d = prof_dims.get(dims_list[0])
-                    if low_raw_type in ("stacked_bar_column", "stacked_bar", "stacked_column") and not sec_id and len(dims_list) < 2:
-                        # Single-measure, single-dimension stacked charts remap to bar_column (preserving business question)
-                        raw_type = "bar_column"
-                    elif raw_type in ("donut", "pie"):
-                        if m_id in llm_donut_used or (dp_d and dp_d.cardinality > 6):
-                            raw_type = "bar_column"
-                        else:
-                            llm_donut_used.add(m_id)
+                    if raw_type in ("donut", "pie"):
+                        llm_donut_used.add(m_id)
                     has_time_dim = any(
                         dim_map[d].dimension_category == DimensionCategory.TIME
                         for d in dims_list
@@ -474,7 +479,8 @@ class ChartRecommendationService:
                         rejected_reasons.append({"title": cand_label, "reason": f"dimension_count_mismatch:{resolved_type}:{len(dims_list)}"})
                         continue
                     det_title, det_desc = build_deterministic_chart_title(
-                        m_obj, primary_d_obj, resolved_type, agg, meas_map.get(sec_id) if sec_id else None
+                        m_obj, primary_d_obj, resolved_type, agg, meas_map.get(sec_id) if sec_id else None,
+                        dim_map[dims_list[1]] if len(dims_list) > 1 else None,
                     )
                     cand_title = str(item.get("businessTitle") or "").strip()
                     final_title = cand_title if _validate_business_title(cand_title, m_obj, primary_d_obj) else det_title
@@ -566,6 +572,7 @@ class ChartRecommendationService:
                 f"Preferred UNUSED eligible dimensions: {unused_eligible_dims}.\n"
                 f"Allowed chart types: {meta_ctx['allowed_sac_chart_types']}.\n"
                 f"Already selected ({len(llm_recs)}): {[r.title for r in llm_recs]} using pairs {existing_sigs}.\n"
+                f"Chart types already used: {[r.chart_type for r in llm_recs]}. Prefer other types that fit the fields.\n"
                 f"Rejected issues to avoid: {rejected_reasons[-4:]}.\n"
                 f"Recommend {needed} more DISTINCT, non-table, business-critical analytical charts "
                 "(no donut/pie on time dimensions, no scatter on time dimensions, no duplicate measure+dimension pairs). "
@@ -650,13 +657,14 @@ class ChartRecommendationService:
                             if compat is not None:
                                 rejected_reasons.append({"title": cand_label, "reason": f"continuation_{compat}"})
                                 continue
+                        raw_type, dims_list = self._fit_chart_type(raw_type, m_obj, sec_id, dims_list, dim_map, prof_dims, llm_donut_used, _is_meaningless_chart_dim)
                         sig = (m_id, sec_id or "", tuple(dims_list))
                         if sig in llm_seen:
                             rejected_reasons.append({"title": cand_label, "reason": f"continuation_duplicate_signature:{m_id}:{sec_id or ''}:{dims_list}"})
                             continue
                         llm_seen.add(sig)
-                        if low_raw_type in ("stacked_bar_column", "stacked_bar", "stacked_column") and not sec_id and len(dims_list) < 2:
-                            raw_type = "bar_column"
+                        if raw_type in ("donut", "pie"):
+                            llm_donut_used.add(m_id)
                         has_time_dim = any(
                             dim_map[d].dimension_category == DimensionCategory.TIME
                             for d in dims_list
@@ -670,7 +678,7 @@ class ChartRecommendationService:
                             semantic_type=m_obj.semantic_type,
                         )
                         sac_def = SAC_VERIFIED_WIDGETS.get(resolved_type)
-                        det_title, det_desc = build_deterministic_chart_title(m_obj, primary_d_obj, resolved_type, agg, meas_map.get(sec_id) if sec_id else None)
+                        det_title, det_desc = build_deterministic_chart_title(m_obj, primary_d_obj, resolved_type, agg, meas_map.get(sec_id) if sec_id else None, dim_map[dims_list[1]] if len(dims_list) > 1 else None)
                         cand_title = str(item.get("businessTitle") or "").strip()
                         final_title = cand_title if _validate_business_title(cand_title, m_obj, primary_d_obj) else det_title
                         cand_desc = str(item.get("businessDescription") or "").strip()
@@ -915,6 +923,40 @@ class ChartRecommendationService:
             })
             self.last_rejection_diagnostics = diag
         return out
+
+    @staticmethod
+    def _fit_chart_type(raw_type, m_obj, sec_id, dims, dim_map, prof_dims, share_used, is_meaningless) -> Tuple[str, List[str]]:
+        """
+        Keep the chart type the LLM chose when its fields can be drawn that way, else the closest one that can.
+        Returns the type and the dimensions it really shows.
+        """
+        key = str(raw_type).lower().replace("-", "_").replace(" ", "_")
+        chart = DISALLOWED_OR_ALIAS_REMAPS[key][0] if key in DISALLOWED_OR_ALIAS_REMAPS else key
+
+        def is_time(name):
+            return dim_map[name].dimension_category == DimensionCategory.TIME
+
+        dims = list(dict.fromkeys(dims))
+        pair = [dims[0]] + [d for d in dims[1:] if not is_meaningless(dim_map[d])][:1]
+        additive = (m_obj.calculation or {}).get("mode", "SUM") == "SUM"
+        on_time = is_time(dims[0])
+        plain = "line" if on_time else "bar_column"
+
+        if chart == "heat_map":
+            return (chart, pair) if len(pair) == 2 else (plain, pair)
+        if chart in ("stacked_bar_column", "stacked_area", "combination_stacked_column_line") and not sec_id:
+            if len(pair) == 2 and additive:
+                return ("stacked_area" if chart == "stacked_area" and on_time else "stacked_bar_column"), pair
+            return ("area" if chart == "stacked_area" and on_time else plain), pair[:1]
+        if chart in ("donut", "pie"):
+            profile = prof_dims.get(dims[0])
+            fits = additive and m_obj.technical_name not in share_used and not (profile and profile.cardinality > 6)
+            return (chart if fits else "bar_column"), pair[:1]
+        if chart == "waterfall" and (on_time or not additive):
+            return plain, pair[:1]
+        if chart == "bullet" and (on_time or not sec_id):
+            return plain, pair[:1]
+        return chart, pair[:1]
 
     @staticmethod
     def _chart_aggregation(m_obj, suggested: Any) -> str:

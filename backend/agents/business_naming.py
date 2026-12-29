@@ -81,11 +81,14 @@ def humanize_cds_label(
 ) -> str:
     """Convert a CDS label or technical name into a clean business-friendly label."""
     cand = (raw_label or "").strip()
-    if not cand or cand.lower() == technical_name.lower() or "_" in cand or re.search(r"[a-z][A-Z]", cand):
+    if not cand or cand.lower() == technical_name.lower() or "_" in cand or re.search(r"[a-z][A-Z]|[A-Z]{2}[a-z]{2}", cand):
         cand = _split_camel_and_underscores(cand or technical_name)
 
     # Remove technical currency/unit suffixes like "In EUR", "In USD", "In Transaction Currency"
     cand = re.sub(r"\bIn\s+(EUR|USD|GBP|INR|JPY|CHF|CAD|AUD|Transaction\s+Currency|Company\s+Code\s+Currency)\b", "", cand, flags=re.IGNORECASE).strip()
+    # "Product Hierarchy L1Name" -> "Product Line"
+    cand = re.sub(r"(?<=\d)\s?Name$", "", cand)
+    cand = re.sub(r"\bHierarchy L1$", "Line", cand)
     cand = re.sub(r"\s+", " ", cand)
 
     words = []
@@ -203,6 +206,7 @@ def build_deterministic_chart_title(
     chart_type: str,
     aggregation: str = "SUM",
     secondary_measure: Optional[ClassifiedField] = None,
+    second_dimension: Optional[ClassifiedField] = None,
 ) -> Tuple[str, str]:
     """Generate a clean, business-friendly (title, description) pair from CDS metadata."""
     m_name = humanize_cds_label(measure.label, measure.technical_name, measure.semantic_type, role="measure")
@@ -221,7 +225,14 @@ def build_deterministic_chart_title(
         )
     )
 
-    if is_time:
+    if second_dimension:
+        d2_name = humanize_cds_label(second_dimension.label, second_dimension.technical_name, second_dimension.semantic_type, role="dimension")
+        title = f"{m_name} by {d_name} and {d2_name}"
+        desc = f"Shows where {m_name.lower()} is high or low by {d_name.lower()} and {d2_name.lower()}."
+    elif chart_type == "waterfall" and d_name:
+        title = f"Change in {m_name} by {d_name}"
+        desc = f"Shows which {d_name.lower()} raised or lowered {m_name.lower()} against the prior year."
+    elif is_time:
         prefix = "Quarterly" if "quarter" in d_low else ("Monthly" if any(t in d_low for t in ("month", "date")) else "")
         if secondary_measure:
             sec_name = humanize_cds_label(secondary_measure.label, secondary_measure.technical_name, secondary_measure.semantic_type, role="measure")

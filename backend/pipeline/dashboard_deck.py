@@ -10,9 +10,10 @@ from typing import List, Literal, Optional
 
 from pydantic import BaseModel, Field
 from pptx import Presentation
-from pptx.chart.data import CategoryChartData
+from pptx.chart.data import CategoryChartData, XyChartData
 from pptx.dml.color import RGBColor
-from pptx.enum.chart import XL_CHART_TYPE as T, XL_LABEL_POSITION as POS, XL_LEGEND_POSITION as LP, XL_TICK_LABEL_POSITION as TICK
+from pptx.enum.chart import XL_CHART_TYPE as T, XL_LABEL_POSITION as POS, XL_LEGEND_POSITION as LP, XL_MARKER_STYLE, XL_TICK_LABEL_POSITION as TICK
+from pptx.enum.text import MSO_ANCHOR, PP_ALIGN
 from pptx.oxml import parse_xml
 from pptx.oxml.ns import nsdecls, qn
 from pptx.util import Inches as I, Pt
@@ -55,16 +56,25 @@ class Series(BaseModel):
     values: List[Optional[float]] = Field(default_factory=list, max_length=200)
 
 
+class Cell(BaseModel):
+    """One heat map field with the colours it has on screen."""
+    text: str = Field(default="", max_length=20)
+    color: str = Field(default="#F6F8FB", pattern=r"^#[0-9A-Fa-f]{6}$")
+    ink: str = Field(default="#0F2747", pattern=r"^#[0-9A-Fa-f]{6}$")
+
+
 class ChartTile(BaseModel):
     title: str = Text
     note: str = Text
-    kind: Literal["trend", "ranked", "columns", "donut", "combo", "empty"]
-    style: Literal["line", "column", "column_line", "side", "stack"] = "column"
+    kind: Literal["trend", "ranked", "columns", "donut", "combo", "heatmap", "waterfall", "stacked", "scatter", "bullet", "empty"]
+    style: Literal["line", "column", "column_line", "side", "stack", "pie"] = "column"
     message: str = Text
     categories: List[str] = Field(default_factory=list, max_length=200)
-    series: List[Series] = Field(default_factory=list, max_length=4)
+    series: List[Series] = Field(default_factory=list, max_length=8)
     growth: List[Growth] = Field(default_factory=list, max_length=200)
     colors: List[str] = Field(default_factory=list, max_length=12)
+    cells: List[List[Cell]] = Field(default_factory=list, max_length=12)
+    axis_min: float = 0
 
 
 class DashboardView(BaseModel):
@@ -140,9 +150,9 @@ def _move_to_line(chart, index: int, color):
     _paint(chart.plots[1].series[0], color, as_line=True)
 
 
-def _growth_column(slide, growth: List[Growth], x, y, h):
-    """YoY % beside each bar, lined up with the plot area set in _fix_plot_area."""
-    text(slide, x, y - 0.17, 0.55, 0.16, "YoY", 7, GREY, align=2)
+def _growth_column(slide, growth: List[Growth], x, y, h, title="YoY"):
+    """YoY % (or share of target) beside each bar, lined up with the plot area set in _fix_plot_area."""
+    text(slide, x, y - 0.17, 0.55, 0.16, title, 7, GREY, align=2)
     step = h / max(1, len(growth))
     for i, g in enumerate(growth):
         text(slide, x, y + i * step, 0.55, step, g.label or "–", 8, _tone(g.status), True, 2)
@@ -160,15 +170,20 @@ def _fix_plot_area(chart, x, y, w, h):
         f'<c:xMode val="edge"/><c:yMode val="edge"/>{parts}</c:manualLayout></c:layout>'))
 
 
+def _colors(tile: ChartTile):
+    return [_rgb(c.lstrip("#")) for c in tile.colors if re.fullmatch(r"#[0-9A-Fa-f]{6}", c)] or DONUT
+
+
 def _donut(slide, tile: ChartTile, x, y, w, h):
-    colors = [_rgb(c.lstrip("#")) for c in tile.colors if re.fullmatch(r"#[0-9A-Fa-f]{6}", c)] or DONUT
+    colors = _colors(tile)
+    pie = tile.style == "pie"
     values = [v or 0 for v in tile.series[0].values]
     total = sum(values)
     data = CategoryChartData()
     data.categories = tile.categories
     data.add_series(tile.series[0].name, values)
     size = min(h - 0.4, w * 0.44)
-    chart = slide.shapes.add_chart(T.DOUGHNUT, I(x + 0.08), I(y + 0.36), I(size), I(size), data).chart
+    chart = slide.shapes.add_chart(T.PIE if pie else T.DOUGHNUT, I(x + 0.08), I(y + 0.36), I(size), I(size), data).chart
     chart.has_title = chart.has_legend = False
     hole = chart.plots[0]._element.find(qn("c:holeSize"))
     if hole is not None:
@@ -177,7 +192,8 @@ def _donut(slide, tile: ChartTile, x, y, w, h):
         fill = chart.plots[0].series[0].points[i].format.fill
         fill.solid()
         fill.fore_color.rgb = colors[i % len(colors)]
-    text(slide, x + 0.08, y + 0.36, size, size, _compact(total), 11, DARK, True, 2)
+    if not pie:
+        text(slide, x + 0.08, y + 0.36, size, size, _compact(total), 11, DARK, True, 2)
     left, step = x + size + 0.2, min(0.42, (h - 0.42) / max(1, len(values)))
     width = x + w - left - 0.1
     top = y + 0.36 + max(0, (h - 0.42 - step * len(values)) / 2)
@@ -191,6 +207,91 @@ def _donut(slide, tile: ChartTile, x, y, w, h):
         text(slide, left + width - 0.6, yy, 0.55, step, growth.label, 8, _tone(growth.status), True, 3)
 
 
+def _heatmap(slide, tile: ChartTile, x, y, w, h):
+    """A native table: one row per member of the first dimension, darker cells are higher."""
+    rows, cols = len(tile.cells), len(tile.categories)
+    name_width = min(1.5, w * 0.28)
+    top, height = y + 0.5, h - 0.58
+    shape = slide.shapes.add_table(rows + 1, cols + 1, I(x + 0.1), I(top), I(w - 0.2), I(height))
+    table = shape.table
+    table.first_row = table.horz_banding = False
+    cell_width = (w - 0.2 - name_width) / cols
+    table.columns[0].width = I(name_width)
+    for c in range(cols):
+        table.columns[c + 1].width = I(cell_width)
+    for row in table.rows:
+        row.height = I(height / (rows + 1))
+
+    def put(r, c, value, ink, fill, align, bold=False):
+        cell = table.cell(r, c)
+        cell.margin_left = cell.margin_right = I(0.03)
+        cell.margin_top = cell.margin_bottom = 0
+        cell.vertical_anchor = MSO_ANCHOR.MIDDLE
+        cell.fill.solid()
+        cell.fill.fore_color.rgb = fill
+        paragraph = cell.text_frame.paragraphs[0]
+        paragraph.alignment = align
+        run = paragraph.add_run()
+        run.text = value
+        run.font.size, run.font.name, run.font.bold, run.font.color.rgb = Pt(7.5), "Arial", bold, ink
+
+    put(0, 0, "", GREY, WHITE, PP_ALIGN.LEFT)
+    for c, name in enumerate(tile.categories):
+        put(0, c + 1, "\n".join(textwrap.wrap(name, max(4, int(cell_width * 14)), max_lines=2, placeholder="…")), GREY, WHITE, PP_ALIGN.CENTER)
+    for r, cells in enumerate(tile.cells):
+        put(r + 1, 0, _short(tile.series[r].name if r < len(tile.series) else "", name_width - 0.06, 8), DARK, WHITE, PP_ALIGN.LEFT)
+        for c, cell in enumerate((cells + [Cell()] * cols)[:cols]):
+            put(r + 1, c + 1, cell.text, _rgb(cell.ink[1:]), _rgb(cell.color[1:]), PP_ALIGN.CENTER, True)
+
+
+def _scatter(slide, tile: ChartTile, x, y, w, h):
+    """Each category as a named point: first measure to the right, second one up."""
+    first, second = tile.series[:2]
+    points = [(n, a, b) for n, a, b in zip(tile.categories, first.values, second.values) if a is not None and b is not None]
+    data = XyChartData()
+    ser = data.add_series(second.name)
+    for _, a, b in points:
+        ser.add_data_point(a, b)
+    chart = slide.shapes.add_chart(T.XY_SCATTER, I(x + 0.05), I(y + 0.32), I(w - 0.1), I(h - 0.36), data).chart
+    chart.has_title = chart.has_legend = False
+    chart.font.size, chart.font.name, chart.font.color.rgb = Pt(8), "Arial", GREY
+    for axis, s in ((chart.category_axis, first), (chart.value_axis, second)):
+        axis.has_title = True
+        axis.axis_title.text_frame.text = s.name
+        axis.axis_title.text_frame.paragraphs[0].runs[0].font.size = Pt(8)
+        axis.tick_labels.number_format, axis.tick_labels.number_format_is_linked = _number_format([s]), False
+        axis.has_major_gridlines = True
+        axis.major_gridlines.format.line.color.rgb = LINE
+        axis.format.line.fill.background()
+    drawn = chart.plots[0].series[0]
+    drawn.format.line.fill.background()
+    drawn.marker.style, drawn.marker.size = XL_MARKER_STYLE.CIRCLE, 9
+    drawn.marker.format.fill.solid()
+    drawn.marker.format.fill.fore_color.rgb = BLUE
+    named = []
+    spans = [max(p[k] for p in points) - min(p[k] for p in points) or 1 for k in (1, 2)]
+    for i, (name, a, b) in enumerate(points):
+        if any(abs(a - x0) < spans[0] * 0.24 and abs(b - y0) < spans[1] * 0.3 for x0, y0 in named):
+            continue  # names would lie on top of each other
+        named.append((a, b))
+        label = drawn.points[i].data_label
+        label.position = POS.ABOVE
+        label.text_frame.text = _short(name, 1.3, 8)
+        run = label.text_frame.paragraphs[0].runs[0]
+        run.font.size, run.font.color.rgb = Pt(7.5), DARK
+
+
+def _bridge_parts(tile: ChartTile) -> List[Series]:
+    """Floating bars as stacked columns: an invisible base below the visible part. Works across zero as well."""
+    base, above, below = [], [], []
+    for a, b in zip(tile.series[0].values, tile.series[1].values):
+        low, high = sorted((a or 0, b or 0))
+        base.append(low if low > 0 else high if high < 0 else 0)
+        above.append(high - max(low, 0) if high > 0 else 0)
+        below.append(low - min(high, 0) if low < 0 else 0)
+    return [Series(name="Base", values=base), Series(name="Value", values=above), Series(name="Below zero", values=below)]
+
+
 def _compact(v: float) -> str:
     for limit, unit in ((1e6, " M"), (1e3, " K")):
         if abs(v) >= limit:
@@ -200,8 +301,8 @@ def _compact(v: float) -> str:
 
 def _chart(slide, tile: ChartTile, x, y, w, h):
     rect(slide, x, y, w, h, border=LINE)
-    # A donut's note goes under the title, as on screen, so the title keeps the full width.
-    under = tile.kind == "donut"
+    # The note of these charts goes under the title, as on screen, so the title keeps the full width.
+    under = tile.kind in ("donut", "heatmap", "waterfall") and bool(tile.note)
     note_width = 0 if under else min(w * 0.45, len(tile.note) * 0.06 + 0.08)
     text(slide, x + 0.12, y + 0.06, w - note_width - 0.5, 0.26, _short(tile.title, w - note_width - 0.5, 10.5), 10.5, DARK, True)
     if under:
@@ -214,6 +315,15 @@ def _chart(slide, tile: ChartTile, x, y, w, h):
         return
     if tile.kind == "donut":
         return _donut(slide, tile, x, y, w, h)
+    if tile.kind == "heatmap" and tile.cells:
+        return _heatmap(slide, tile, x, y, w, h)
+    if tile.kind == "scatter" and len(tile.series) > 1:
+        return _scatter(slide, tile, x, y, w, h)
+    bridge = tile.kind == "waterfall" and len(tile.series) > 1
+    if bridge:
+        tile = tile.model_copy(update={"series": _bridge_parts(tile)})
+    ranked = tile.kind in ("ranked", "bullet")
+    stacked = bridge or tile.kind == "stacked" or tile.style == "stack"
 
     series = [s.model_copy(update={"values": (s.values + [None] * len(tile.categories))[: len(tile.categories)]}) for s in tile.series]
     line_all = tile.kind == "trend" and tile.style == "line"
@@ -221,43 +331,57 @@ def _chart(slide, tile: ChartTile, x, y, w, h):
     if tile.kind == "columns" or (tile.kind == "trend" and tile.style == "column"):
         series = series[::-1]  # prior year first, as in the template
     data = CategoryChartData()
-    if tile.kind == "ranked":  # one line each: two-line names do not fit beside thin bars
+    if ranked:  # one line each: two-line names do not fit beside thin bars
         labels = [textwrap.shorten(c, 34, placeholder="…") for c in tile.categories]
     else:
         chars = max(9, int(w * 15 / len(tile.categories)))
         labels = ["\n".join(textwrap.wrap(c, chars, max_lines=2, placeholder="…")) or c for c in tile.categories]
-    if tile.kind == "columns" and any(g.label for g in tile.growth):
+    if tile.kind in ("columns", "waterfall") and any(g.label for g in tile.growth):
         labels = [f"{c}\n{g.label}" for c, g in zip(labels, tile.growth)]
     data.categories = labels
     for s in series:
         data.add_series(s.name, s.values)
-    kind = T.LINE_MARKERS if line_all else T.BAR_CLUSTERED if tile.kind == "ranked" else T.COLUMN_STACKED if tile.style == "stack" else T.COLUMN_CLUSTERED
-    ranked_growth = tile.kind == "ranked" and any(g.label for g in tile.growth)
+    kind = T.LINE_MARKERS if line_all else T.BAR_CLUSTERED if ranked else T.AREA_STACKED if tile.kind == "stacked" and tile.style == "line" else T.COLUMN_STACKED if stacked else T.COLUMN_CLUSTERED
+    ranked_growth = ranked and any(g.label for g in tile.growth)
     cx, cy, cw, ch = x + 0.05, y + 0.32, w - 0.1 - (0.6 if ranked_growth else 0), h - 0.36
+    if under:
+        cy, ch = cy + 0.14, ch - 0.14
     chart = slide.shapes.add_chart(kind, I(cx), I(cy), I(cw), I(ch), data).chart
     chart.font.size, chart.font.name, chart.font.color.rgb = Pt(8), "Arial", GREY
-    chart.has_title, chart.has_legend = False, len(series) > 1
+    chart.has_title, chart.has_legend = False, len(series) > 1 and not bridge
     if chart.has_legend:
-        chart.legend.position = LP.BOTTOM if tile.kind == "ranked" else LP.TOP
+        chart.legend.position = LP.BOTTOM if ranked else LP.TOP
         chart.legend.include_in_layout = False
-    if tile.kind == "ranked" and max(map(len, labels)) > 18:
+    if ranked and max(map(len, labels)) > 18:
         chart.category_axis.tick_labels.font.size = Pt(6.5)
     fmt = _number_format(series)
-    _plain_axis(chart, fmt, visible=tile.kind != "ranked")
+    _plain_axis(chart, fmt, visible=not ranked)
     if not line_all and min(points) >= 0:
-        chart.value_axis.minimum_scale = 0  # PowerPoint starts bars of similar size near their value
+        chart.value_axis.minimum_scale = max(0, tile.axis_min)  # PowerPoint starts bars of similar size near their value
     chart.category_axis.tick_label_position = TICK.LOW  # below the plot, also with negative values
 
     colors = {s.name: c for s, c in zip(tile.series, (BLUE, LIGHT, NAVY, ORANGE))}
     if line_all and len(tile.series) > 1:
         colors[tile.series[1].name] = SLATE
+    if tile.kind == "bullet" and len(tile.series) > 1:
+        colors[tile.series[1].name] = NAVY
+    if tile.kind == "stacked":
+        colors = {s.name: _colors(tile)[i % len(_colors(tile))] for i, s in enumerate(tile.series)}
     if tile.kind == "combo" and len(tile.series) > 1:
         colors[tile.series[1].name] = ORANGE
     for s in chart.plots[0].series:
         _paint(s, colors.get(s.name, BLUE), as_line=line_all)
-    if not line_all:
-        chart.plots[0].gap_width, chart.plots[0].overlap = 55, 100 if tile.style == "stack" else 0
-    if tile.kind == "ranked":
+    if bridge:
+        invisible, *visible = chart.plots[0].series
+        invisible.format.fill.background()
+        for s in visible:
+            for i in range(len(tile.categories)):
+                fill = s.points[i].format.fill
+                fill.solid()
+                fill.fore_color.rgb = _colors(tile)[i % len(_colors(tile))]
+    if not line_all and kind != T.AREA_STACKED:
+        chart.plots[0].gap_width, chart.plots[0].overlap = 55, 100 if stacked else 0
+    if ranked:
         chart.category_axis.reverse_order = True
         for s in chart.plots[0].series:
             labels_ = s.data_labels
@@ -268,7 +392,7 @@ def _chart(slide, tile: ChartTile, x, y, w, h):
         name_width = min(0.36, 1.35 / cw)
         _fix_plot_area(chart, name_width, top, 0.98 - name_width, height)
         if ranked_growth:
-            _growth_column(slide, tile.growth[: len(tile.categories)], x + w - 0.62, cy + top * ch, height * ch)
+            _growth_column(slide, tile.growth[: len(tile.categories)], x + w - 0.62, cy + top * ch, height * ch, "" if tile.kind == "bullet" else "YoY")
     if prior_line:
         _move_to_line(chart, 1, ORANGE if tile.kind == "combo" else SLATE)
 

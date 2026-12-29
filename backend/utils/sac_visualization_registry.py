@@ -207,7 +207,6 @@ SAC_VERIFIED_WIDGETS: Dict[str, SACWidgetDefinition] = {
         supports_comparison_series=False,
         supports_top_n=False,
         supports_dual_axis=False,
-        implementation_status="planned",
         notes="Native SAC Waterfall chart for positive/negative bridge breakdowns.",
     ),
     "numeric_point": SACWidgetDefinition(
@@ -234,7 +233,6 @@ SAC_VERIFIED_WIDGETS: Dict[str, SACWidgetDefinition] = {
         supports_comparison_series=True,
         supports_top_n=True,
         supports_dual_axis=False,
-        implementation_status="planned",
         notes="Native SAC Bullet chart for actual vs target/threshold comparison.",
     ),
     "heat_map": SACWidgetDefinition(

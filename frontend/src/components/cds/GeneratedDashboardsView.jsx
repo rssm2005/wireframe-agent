@@ -7,7 +7,6 @@ import {
   resolveModelDisplayName,
   resolveBusinessChartTitle,
   humanizeTechnicalField,
-  groupRowsBy,
   sumField,
   avgField,
   countDistinct,
@@ -22,7 +21,7 @@ import {
   filterRowsByLinkedSelections,
 } from '../../utils/linkedAnalysisManager';
 import {
-  MONTHS, buildChartView, buildKpiView, growth, monthOf, monthRangeLabel, monthlyGrowth, inPeriod, yearMonthOf, resolvePeriodFields, splitCurrentPrior, timeGrain, visibleDimensions,
+  MONTHS, buildBridgeView, buildChartView, buildKpiView, buildMatrixView, buildStackView, growth, monthOf, monthRangeLabel, monthlyGrowth, inPeriod, yearMonthOf, resolvePeriodFields, splitCurrentPrior, timeGrain, visibleDimensions,
 } from '../../utils/dashboardViewModel';
 import { scaleOption } from '../../utils/chartScale';
 import { useDashboardScale } from '../../utils/dashboardScale';
@@ -35,13 +34,9 @@ import {
 } from '../../utils/kpiEvaluation';
 import {
   businessLabel,
-  formatSapPeriodLabel,
   resolveChartExecutionStatus,
 } from '../../utils/semanticLabels';
 import {
-  buildColumnOption,
-  buildHorizontalBarOption,
-  buildWaterfallOption,
   resolveMeasureFormatSpec,
   formatAxisOrTooltipValue,
 } from '../sac/sacChartOptions';
@@ -49,6 +44,9 @@ import {
   CY_COLOR, DONUT_COLORS, buildColumnComparison, buildMeasureCombo, sameUnit, buildRankedComparison, buildShareDonut, buildTrendComparison,
   fitsUnderColumns, legendFor, stableColors,
 } from '../sac/comparisonChartOptions';
+import {
+  achieved, bridgeColor, bridgeLabel, bridgeLegend, buildBullet, buildHeatMap, buildScatter, buildStacked, buildWaterfall, bulletLegend, heatStyle,
+} from '../sac/analysisChartOptions';
 import DashboardHeader from '../sac/DashboardHeader';
 import GlobalFilterBar from '../sac/GlobalFilterBar';
 import AcceptedFilterBar from './AcceptedFilterBar';
@@ -117,6 +115,10 @@ const GeneratedDashboardsView = ({
     { id: 'donut', label: 'Donut' },
     { id: 'pie', label: 'Pie' },
     { id: 'waterfall', label: 'Waterfall' },
+    { id: 'heat_map', label: 'Heat Map' },
+    { id: 'stacked_area', label: 'Stacked Area' },
+    { id: 'scatterplot', label: 'Scatterplot' },
+    { id: 'bullet', label: 'Bullet' },
     { id: 'table', label: 'Analytical Table' },
   ];
   const COLOR_SWATCHES = ['#1769C2', '#16865B', '#D99A32', '#D14352', '#6366F1', '#0D9488', '#0B2545'];
@@ -630,6 +632,7 @@ const GeneratedDashboardsView = ({
         measure: ov.measure ?? ch.measure ?? '',
         secondary_measure: ov.secondary_measure ?? ch.secondary_measure ?? '',
         dimension: (ov.dimensions ?? ch.dimensions ?? [])[0] || '',
+        dimension2: (ov.dimensions ?? ch.dimensions ?? [])[1] || '',
         aggregation: ov.aggregation ?? ch.aggregation ?? 'SUM',
         rankMode: ov.rankMode ?? 'all',
         colSpan: sz.colSpan ?? cw.colSpan ?? defaultSpan,
@@ -745,8 +748,13 @@ const GeneratedDashboardsView = ({
       return (b) => sumField(b, field);
     };
     const aggregate = aggregateBy(meas);
-    const secMeas = ch.secondary_measure && ch.secondary_measure !== meas && aggregateBy(ch.secondary_measure) ? ch.secondary_measure : null;
     const type = ch.chart_type || 'bar_column';
+    // These show one measure; a second one would turn them into another chart.
+    const oneMeasure = ['donut', 'pie', 'heat_map', 'waterfall', 'stacked_area'].includes(type);
+    const secMeas = !oneMeasure && ch.secondary_measure && ch.secondary_measure !== meas && aggregateBy(ch.secondary_measure) ? ch.secondary_measure : null;
+    // A second dimension counts when both have several members in the model; a filter must not change the chart type.
+    const several = (f) => new Set(sampleRowsOf(mAn).map((r) => r?.[f])).size > 1;
+    const dim2 = [ch.dimensions?.[1]].find((f) => f && f !== dim && fields[f] && several(f) && several(dim)) || null;
     const formatOf = (field) => resolveMeasureFormatSpec(
       field, fields[field], /\*\s*100\b/.test(fields[field]?.calculation?.formula || '') ? { ...ch, format_hint: 'percent' } : ch, currencyCode,
     );
@@ -761,24 +769,48 @@ const GeneratedDashboardsView = ({
     const kpiDir = kpiOn(meas)?.intelligence_decision?.business_direction;
     const growthOptions = { direction: kpiDir && kpiDir !== 'unclassified' ? kpiDir : null, isPercentMetric: fmt.kind === 'percent' };
     const view = aggregate && buildChartView({
-      split, dimension: dim, aggregate, name: measLabel, growthOptions, rank: ov.rankMode || 'all', limit: 5,
+      split, dimension: dim, aggregate, name: measLabel, growthOptions, rank: ov.rankMode || 'all', limit: ['scatterplot', 'bubble'].includes(type) ? 12 : 5,
     });
 
-    let kind = 'other';
+    // Without what it needs (a second dimension or measure, totals), a chart falls back to bars or a trend.
+    const plainKind = () => {
+      if (view.grain) return 'trend';
+      return slot === 'primary' || !fitsUnderColumns(view.labels) ? 'ranked' : 'columns';
+    };
+    const stacks = ['stacked_bar_column', 'stacked_area', 'combination_stacked_column_line'].includes(type);
+    let kind;
     if (type === 'table') kind = 'table';
-    else if (secMeas && !['scatterplot', 'bubble', 'heat_map', 'bullet', 'waterfall'].includes(type)) kind = 'combo';
-    else if (['line', 'area', 'time_series', 'combination_column_line'].includes(type) && view.grain) kind = 'trend';
+    else if (type === 'heat_map' && dim2) kind = 'heatmap';
+    else if (type === 'waterfall' && !view.grain && isTotal(meas)) kind = 'waterfall';
+    else if (stacks && !secMeas && dim2 && isTotal(meas)) kind = 'stacked';
+    else if (['scatterplot', 'bubble'].includes(type) && secMeas && !view.grain) kind = 'scatter';
+    else if (type === 'bullet' && secMeas && !view.grain && sameUnit(fmt, formatOf(secMeas))) kind = 'bullet';
+    else if (secMeas) kind = 'combo';
     else if (['donut', 'pie'].includes(type)) {
       // Shares need non-negative parts, so returns that push a slice below zero are drawn as bars.
       kind = isTotal(meas) && split.current.length && view.current.every((v) => (v ?? 0) >= 0) ? 'donut' : 'ranked';
-    } else if (['bar_column', 'horizontal_bar', 'time_series', 'line', 'area', 'combination_column_line'].includes(type) && !secMeas) {
-      if (view.grain) kind = 'trend';
-      else kind = slot === 'primary' || type === 'horizontal_bar' || !fitsUnderColumns(view.labels, slot === 'primary') ? 'ranked' : 'columns';
+    } else kind = plainKind();
+
+    const shape = { split, aggregate };
+    const wide = slot === 'primary';
+    let extra = null;
+    if (kind === 'heatmap') {
+      // Time runs from left to right.
+      const [colDim, rowDim] = timeGrain(dim2, rows[0]?.[dim2]) && !view.grain ? [dim2, dim] : [dim, dim2];
+      extra = { ...buildMatrixView({ ...shape, rowDim, colDim, maxCols: wide ? 6 : 4 }), colDim };
+    } else if (kind === 'waterfall') {
+      extra = buildBridgeView({ ...shape, dimension: dim, name: measLabel, growthOptions, limit: wide ? 6 : 3 });
+    } else if (kind === 'stacked') {
+      extra = buildStackView({ ...shape, dimension: dim, stackBy: dim2, limit: 6, parts: wide ? 5 : 3 });
+      const names = extra.series.map((x) => x.name);
+      const colors = stableColors(names, donutOrder({ mAn, dim: dim2, meas, split, aggregateBy }), DONUT_COLORS);
+      extra.series.forEach((x, i) => { x.color = x.name === 'Other' ? '#A9B8CB' : colors[i]; });
+      if (extra.series.some((x) => x.values.some((v) => v < 0))) kind = plainKind();
     }
 
     // Both measures on the same axis labels; a missing bucket stays empty.
     let second = null;
-    if (kind === 'combo') {
+    if (['combo', 'scatter', 'bullet'].includes(kind)) {
       const other = buildChartView({ split, dimension: dim, aggregate: aggregateBy(secMeas), limit: Infinity });
       const at = new Map(other.labels.map((l, i) => [l, other.current[i]]));
       second = {
@@ -798,10 +830,18 @@ const GeneratedDashboardsView = ({
 
     // The header already names the dashboard currency.
     const unit = fmt.kind === 'currency' ? (currencyCode === currency ? '' : currencyCode) : fmt.kind === 'percent' ? '%' : fmt.unit || '';
-    const cutNote = view && view.total > view.shown ? `${ov.rankMode === 'bottom5' ? 'Bottom' : 'Top'} ${view.shown} of ${view.total}` : '';
+    const shownNote = {
+      donut: `Share of total${type === 'pie' ? ` ${formatAxisOrTooltipValue((view?.current || []).reduce((a, v) => a + (v || 0), 0), fmt, { includeSymbol: false })}` : ''}, ${split.cyLabel}`,
+      heatmap: `${measLabel}, ${split.cyLabel} · darker = higher`,
+      waterfall: extra?.start > 0 ? `Scale starts at ${formatAxisOrTooltipValue(extra.start, fmt, { includeSymbol: false })}` : '',
+      stacked: split.cyLabel,
+      bullet: '% of target',
+      scatter: split.cyLabel,
+    }[kind] || '';
+    const cutNote = kind !== 'waterfall' && view && view.total > view.shown ? `${ov.rankMode === 'bottom5' ? 'Bottom' : 'Top'} ${view.shown} of ${view.total}` : '';
     return {
-      ...base, kind, type, style, pair, view, fmt, measLabel, growthOptions, secMeas, second, aggregateBy,
-      note: [kind === 'donut' ? `Share of total, ${split.cyLabel}` : '', unit, cutNote].filter(Boolean).join(' · '),
+      ...base, kind, type, style, pair, view, extra, fmt, measLabel, growthOptions, secMeas, second, aggregateBy,
+      note: [shownNote, kind === 'bullet' ? '' : unit, kind === 'heatmap' ? '' : cutNote].filter(Boolean).join(' · '),
     };
   };
 
@@ -876,9 +916,9 @@ const GeneratedDashboardsView = ({
       fill: !isEditMode && !ownHeight,
       isEditMode,
       headerExtra: pencilBtn,
-      unitNote: model.note,
+      unitNote: model.kind === 'waterfall' ? '' : model.note,
       interactive: canCrossFilter,
-      selected: Boolean(dim && linkedSelections[dim]?.length),
+      selected: [dim, model.kind === 'heatmap' && model.extra.colDim].some((f) => f && linkedSelections[f]?.length),
     };
 
     if (model.kind === 'empty') {
@@ -909,6 +949,37 @@ const GeneratedDashboardsView = ({
       );
     }
 
+    if (['heatmap', 'waterfall', 'stacked', 'scatter', 'bullet'].includes(model.kind)) {
+      const { view, extra, fmt, second, growthOptions } = model;
+      const opts = {
+        cyLabel: split.cyLabel, pyLabel: split.pyLabel, fmt, currency: mCrcy, color: chartColor, wide: defaultColSpan >= 5, text: scale.text,
+        name: model.measLabel, secondName: second?.name, second: second?.values, secondFmt: second?.fmt, area: model.type === 'stacked_area',
+        growthOf: (value, prior) => growth(model.measLabel, value, prior, growthOptions),
+      };
+      const [option, legend, clickDim, raws] = {
+        heatmap: () => [buildHeatMap(extra, opts), null, extra.colDim, (p) => extra.colRaws[p.value?.[0]]],
+        waterfall: () => [buildWaterfall(extra, opts), bridgeLegend(extra, fmt), dim, (p) => extra.rawValues[p.dataIndex]],
+        stacked: () => [
+          buildStacked(extra, opts), extra.series.map(({ name, color }) => ({ name, color })), dim, (p) => extra.rawValues[p.dataIndex],
+        ],
+        scatter: () => [buildScatter(view, opts), null, dim, (p) => view.rawValues[p.dataIndex]],
+        bullet: () => [buildBullet(view, opts), bulletLegend(model.measLabel, second?.name, chartColor), dim, (p) => view.rawValues[p.dataIndex]],
+      }[model.kind]();
+      return (
+        <ChartCard
+          key={cw.widget_id}
+          {...cardProps}
+          sacType={model.type}
+          legend={legend}
+          option={scaleOption(option, scale)}
+          onChartClick={canCrossFilter ? (p) => {
+            const picked = raws(p);
+            if (picked?.length) toggleLinkedCategory(clickDim, picked);
+          } : null}
+        />
+      );
+    }
+
     if (model.kind === 'donut') {
       const { slices, total } = donutSlices(model);
       const { fmt } = model;
@@ -917,7 +988,7 @@ const GeneratedDashboardsView = ({
           <div className="sac-donut-split">
             <div className="sac-donut-plot">
               <EChart
-                option={scaleOption(buildShareDonut(slices, formatAxisOrTooltipValue(total, fmt, { includeSymbol: false }), fmt, mCrcy), scale)}
+                option={scaleOption(buildShareDonut(slices, formatAxisOrTooltipValue(total, fmt, { includeSymbol: false }), fmt, mCrcy, model.type === 'pie'), scale)}
                 onEvents={{ click: (p) => toggleLinkedCategory(dim, slices[p?.dataIndex]?.raw) }}
               />
             </div>
@@ -939,6 +1010,7 @@ const GeneratedDashboardsView = ({
     }
 
     if (ch.chart_type === 'table') {
+      const { secMeas } = model;
       const maxDimCols = defaultColSpan <= 4 ? 1 : 2;
       const tableDims = (ch.dimensions || []).slice(0, maxDimCols);
       const isAdditive = (ch.aggregation || 'SUM').toUpperCase() === 'SUM';
@@ -1043,141 +1115,7 @@ const GeneratedDashboardsView = ({
       );
     }
 
-    const grouped = dim ? Array.from(groupRowsBy(rows, dim).entries()) : [['All', rows]];
-    const measLabel = businessLabel(meas, fieldMetaMapChart[meas]);
-    const secMeas = model.secMeas;
-    const secMeasLabel = secMeas ? businessLabel(secMeas, fieldMetaMapChart[secMeas]) : null;
-    const effectiveSecMeas = model.secMeas || undefined;
-    const aggFn = (bucket, field) => model.aggregateBy(field)?.(bucket) ?? null;
-    let sorted;
-    if (rankMode === 'top5') {
-      sorted = grouped
-        .map(([k, b]) => [k, b, aggFn(b, meas) ?? 0])
-        .sort((a, b) => b[2] - a[2])
-        .slice(0, 5)
-        .map(([k, b]) => [k, b]);
-    } else if (rankMode === 'bottom5') {
-      sorted = grouped
-        .map(([k, b]) => [k, b, aggFn(b, meas) ?? 0])
-        .sort((a, b) => a[2] - b[2])
-        .slice(0, 5)
-        .map(([k, b]) => [k, b]);
-    } else if (timeGrain(dim, rows[0]?.[dim])) {
-      sorted = grouped.sort((a, b) => a[0].localeCompare(b[0], undefined, { numeric: true }));
-    } else {
-      sorted = grouped
-        .map(([k, b]) => [k, b, aggFn(b, meas) ?? 0])
-        .sort((a, b) => b[2] - a[2])
-        .map(([k, b]) => [k, b]);
-    }
-
-    const rawLabels = sorted.map(([k]) => k);
-    const labels = rawLabels.map((k) => formatSapPeriodLabel(k, dim));
-    const vals1 = sorted.map(([, b]) => Number((aggFn(b, meas) ?? 0).toFixed(2)));
-    const vals2 = effectiveSecMeas ? sorted.map(([, b]) => Number((aggFn(b, effectiveSecMeas) ?? 0).toFixed(2))) : [];
-    const primaryFmt = resolveMeasureFormatSpec(meas, fieldMetaMapChart[meas], ch, mCrcy);
-    const secondaryFmt = effectiveSecMeas
-      ? resolveMeasureFormatSpec(effectiveSecMeas, fieldMetaMapChart[effectiveSecMeas], ch, mCrcy)
-      : null;
-    const rawChartType = ch.chart_type || 'bar_column';
-    const effectiveChartType = rawChartType;
-
-    let option;
-    let legend = null;
-    if (effectiveChartType === 'heat_map') {
-      const dim2 = ch.dimensions?.[1];
-      if (dim && dim2) {
-        const xCats = Array.from(new Set(rows.map((r) => formatSapPeriodLabel(String(r?.[dim] ?? ''), dim)))).slice(0, 8);
-        const yCats = Array.from(new Set(rows.map((r) => formatSapPeriodLabel(String(r?.[dim2] ?? ''), dim2)))).slice(0, 8);
-        const matrix = [];
-        let maxVal = 0;
-        xCats.forEach((xVal, xi) => {
-          yCats.forEach((yVal, yi) => {
-            const cellRows = rows.filter((r) => formatSapPeriodLabel(String(r?.[dim] ?? ''), dim) === xVal && formatSapPeriodLabel(String(r?.[dim2] ?? ''), dim2) === yVal);
-            const v = Number((aggFn(cellRows, meas) ?? 0).toFixed(2));
-            if (v > maxVal) maxVal = v;
-            matrix.push([xi, yi, v]);
-          });
-        });
-        option = {
-          tooltip: {
-            position: 'top',
-            formatter: (p) => `<strong>${xCats[p.value[0]]} × ${yCats[p.value[1]]}</strong><br/>${measLabel}: ${fmtCompactCurrency(p.value[2], mCrcy)}`,
-          },
-          grid: { left: 10, right: 16, top: 12, bottom: 34, containLabel: true },
-          xAxis: { type: 'category', data: xCats, splitArea: { show: true }, axisLabel: { fontSize: 10, color: '#475569' } },
-          yAxis: { type: 'category', data: yCats, splitArea: { show: true }, axisLabel: { fontSize: 10, color: '#475569' } },
-          visualMap: {
-            min: 0,
-            max: maxVal > 0 ? maxVal : 1,
-            orient: 'horizontal',
-            left: 'center',
-            bottom: 0,
-            itemWidth: 10,
-            itemHeight: 110,
-            textStyle: { fontSize: 9, color: '#64748B' },
-            inRange: { color: ['#EAF3FA', '#7FB3E3', '#1769C2', '#0B2545'] },
-          },
-          series: [{ type: 'heatmap', data: matrix, label: { show: xCats.length <= 5 && yCats.length <= 5, fontSize: 9 } }],
-        };
-      } else {
-        option = buildHorizontalBarOption(labels, vals1, { currency: mCrcy, highlightTop: true, color: chartColor });
-      }
-    } else if (effectiveChartType === 'bullet') {
-      // Without a target measure the reference is the prior year, never an invented target.
-      const priorByKey = groupRowsBy(split.prior, dim);
-      const targetVals = effectiveSecMeas ? vals2 : rawLabels.map((k) => (priorByKey.has(k) ? Number((aggFn(priorByKey.get(k), meas) ?? 0).toFixed(2)) : null));
-      legend = [{ name: measLabel, color: chartColor }, { name: secMeasLabel || split.pyLabel, color: '#DCE8F5' }];
-      option = {
-        tooltip: { trigger: 'axis', axisPointer: { type: 'shadow' } },
-        grid: { left: 10, right: 16, top: 8, bottom: 4, containLabel: true },
-        xAxis: { type: 'value', axisLabel: { fontSize: 10, color: '#64748B', formatter: (v) => fmtCompactCurrency(v, mCrcy) } },
-        yAxis: { type: 'category', data: labels, inverse: true, axisLabel: { fontSize: 10, color: '#334155' } },
-        series: [
-          { name: secMeasLabel || split.pyLabel, type: 'bar', data: targetVals, barWidth: 16, barGap: '-80%', itemStyle: { color: '#DCE8F5', borderRadius: 2 }, z: 1 },
-          { name: measLabel, type: 'bar', data: vals1, barWidth: 10, itemStyle: { color: chartColor, borderRadius: 2 }, z: 2 },
-        ],
-      };
-    } else if (effectiveChartType === 'scatterplot' || effectiveChartType === 'bubble') {
-      const scatterPts = labels.map((lbl, idx) => ({
-        name: lbl,
-        value: [vals1[idx], effectiveSecMeas ? vals2[idx] : vals1[idx]],
-      }));
-      option = {
-        tooltip: {
-          trigger: 'item',
-          confine: true,
-          formatter: (p) => `<strong>${p.name}</strong><br/>${measLabel}: ${formatAxisOrTooltipValue(p.value[0], primaryFmt, { compact: false, includeSymbol: true })}<br/>${secMeasLabel || measLabel}: ${formatAxisOrTooltipValue(p.value[1], secondaryFmt || primaryFmt, { compact: false, includeSymbol: true })}`,
-        },
-        grid: { left: 12, right: 16, top: 18, bottom: 12, containLabel: true },
-        xAxis: { type: 'value', name: measLabel, axisLabel: { fontSize: 10, color: '#64748B', formatter: (v) => formatAxisOrTooltipValue(v, primaryFmt, { compact: true, includeSymbol: false }) } },
-        yAxis: { type: 'value', name: secMeasLabel || measLabel, axisLabel: { fontSize: 10, color: '#64748B', formatter: (v) => formatAxisOrTooltipValue(v, secondaryFmt || primaryFmt, { compact: true, includeSymbol: false }) } },
-        series: [{ type: 'scatter', symbolSize: 11, itemStyle: { color: chartColor, opacity: 0.85 }, data: scatterPts }],
-      };
-    } else if (effectiveChartType === 'waterfall') {
-      const total = vals1.reduce((a, b) => a + b, 0);
-      option = buildWaterfallOption(
-        [...labels.slice(0, 6).map((l, i) => ({ label: l, value: vals1[i], type: 'plus' })), { label: 'Total', value: total, type: 'total' }],
-        { currency: mCrcy },
-      );
-    } else {
-      const colSeries = [{ name: measLabel, data: vals1, color: chartColor }];
-      if (effectiveSecMeas) {
-        colSeries.push({ name: secMeasLabel || effectiveSecMeas, data: vals2, color: '#66A9DF' });
-      }
-      option = buildColumnOption(labels, colSeries, { currency: mCrcy, showAvgLine: Boolean(ch.show_avg_line || ch.reference_lines?.length) });
-    }
-
-    return (
-      <ChartCard
-        key={cw.widget_id}
-        {...cardProps}
-        sacType={effectiveChartType}
-        option={scaleOption(option, scale)}
-        legend={legend}
-        onChartClick={canCrossFilter ? (p) => toggleLinkedCategory(dim, [rawLabels[p?.dataIndex]].filter(Boolean)) : null}
-      />
-    );
+    return null;
   };
 
   /** Value, prior year and growth of one KPI, shared by the screen and the PowerPoint export. */
@@ -1322,7 +1260,7 @@ const GeneratedDashboardsView = ({
         const growthOf = (list) => list.map((g) => ({ label: g.label, status: g.status }));
         if (m.kind === 'donut') {
           const { slices } = donutSlices(m);
-          return { ...out, categories: slices.map((x) => x.name), colors: slices.map((x) => x.color), series: [{ name: m.split.cyLabel, values: slices.map((x) => x.value) }], growth: growthOf(slices.map((x) => x.growth)) };
+          return { ...out, style: m.type === 'pie' ? 'pie' : 'column', categories: slices.map((x) => x.name), colors: slices.map((x) => x.color), series: [{ name: m.split.cyLabel, values: slices.map((x) => x.value) }], growth: growthOf(slices.map((x) => x.growth)) };
         }
         if (['trend', 'ranked', 'columns'].includes(m.kind)) {
           return {
@@ -1337,7 +1275,42 @@ const GeneratedDashboardsView = ({
           };
         }
         if (m.kind === 'empty') return out;
-        // Remaining chart types are exported as columns (with a line for a second measure).
+        const label = (v) => formatAxisOrTooltipValue(v, m.fmt, { includeSymbol: false });
+        if (m.kind === 'heatmap') {
+          const all = m.extra.cells.flat().map((c) => c.value).filter((v) => v !== null);
+          const [min, max] = [Math.min(...all), Math.max(...all)];
+          return {
+            ...out,
+            categories: m.extra.cols,
+            series: m.extra.rows.map((name, i) => ({ name, values: m.extra.cells[i].map((c) => c.value) })),
+            cells: m.extra.cells.map((row) => row.map((c) => (c.value === null ? { text: '' } : { text: label(c.value), ...heatStyle(c.value, min, max) }))),
+          };
+        }
+        if (m.kind === 'waterfall') {
+          const { steps, start } = m.extra;
+          return {
+            ...out,
+            axis_min: start,
+            categories: steps.map((x) => x.label),
+            series: [
+              { name: 'From', values: steps.map((x) => (x.kind === 'change' ? x.from : 0)) },
+              { name: 'To', values: steps.map((x) => x.to) },
+            ],
+            colors: steps.map(bridgeColor),
+            growth: steps.map((x) => ({ label: bridgeLabel(x, m.fmt), status: '' })),
+          };
+        }
+        if (m.kind === 'stacked') {
+          return { ...out, style: m.type === 'stacked_area' ? 'line' : 'stack', categories: m.extra.labels, series: m.extra.series, colors: m.extra.series.map((x) => x.color) };
+        }
+        if (m.kind === 'scatter' || m.kind === 'bullet') {
+          return {
+            ...out,
+            categories: m.view.labels,
+            series: [{ name: m.measLabel, values: m.view.current }, { name: m.second.name, values: m.second.values }],
+            growth: m.kind === 'bullet' ? m.view.current.map((v, i) => ({ label: achieved(v, m.second.values[i]), status: '' })) : [],
+          };
+        }
         return {
           ...out,
           kind: 'combo',
@@ -1878,6 +1851,7 @@ const GeneratedDashboardsView = ({
                           measure: nextMeas.some((m) => m.technical_name === d.measure) ? d.measure : (nextMeas[0]?.technical_name || ''),
                           secondary_measure: nextMeas.some((m) => m.technical_name === d.secondary_measure) ? d.secondary_measure : '',
                           dimension: nextDims.some((x) => x.technical_name === d.dimension) ? d.dimension : (nextDims[0]?.technical_name || ''),
+                          dimension2: nextDims.some((x) => x.technical_name === d.dimension2) ? d.dimension2 : '',
                         });
                       }}
                     >
@@ -1942,6 +1916,21 @@ const GeneratedDashboardsView = ({
                       value={d.dimension}
                       onChange={(e) => updateDraft({ dimension: e.target.value })}
                     >
+                      {srcDims.map((x) => (
+                        <option key={x.technical_name} value={x.technical_name}>{x.label || x.technical_name}</option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div>
+                    <label style={{ display: 'block', fontSize: '0.75rem', fontWeight: 600, color: '#475569', marginBottom: '4px' }}>Second Dimension (heat map, stacked)</label>
+                    <select
+                      className="demo-search"
+                      style={{ width: '100%' }}
+                      value={d.dimension2 || ''}
+                      onChange={(e) => updateDraft({ dimension2: e.target.value })}
+                    >
+                      <option value="">None</option>
                       {srcDims.map((x) => (
                         <option key={x.technical_name} value={x.technical_name}>{x.label || x.technical_name}</option>
                       ))}
@@ -2101,7 +2090,7 @@ const GeneratedDashboardsView = ({
                           chart_type: d.chart_type,
                           measure: d.measure,
                           secondary_measure: d.secondary_measure || null,
-                          dimensions: d.dimension ? [d.dimension] : [],
+                          dimensions: [...new Set([d.dimension, d.dimension2])].filter(Boolean),
                           aggregation: d.aggregation,
                           rankMode: d.rankMode || 'all',
                           color: d.color,

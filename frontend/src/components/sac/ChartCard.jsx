@@ -62,7 +62,7 @@ const ChartCard = ({
           {legend?.length > 0 && (
             <ul className="sac-card-legend" aria-label="Legend">
               {legend.map((l) => (
-                <li key={l.name}><span className={`sac-legend-key ${l.line ? 'is-line' : ''}`} style={{ background: l.color }} />{l.name}</li>
+                <li key={l.name}>{l.color && <span className={`sac-legend-key ${l.line ? 'is-line' : ''}`} style={{ background: l.color }} />}{l.name}</li>
               ))}
             </ul>
           )}

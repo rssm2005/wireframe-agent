@@ -70,7 +70,8 @@ export function safeHumanizeTechnicalName(raw = '') {
 export function businessLabel(technicalName, fieldMeta = null) {
   const clean = resolveFieldDisplayLabel(technicalName, fieldMeta)
     .replace(/\s+(in\s+)?\(?(EUR|USD|GBP|INR|JPY|CHF|CAD|AUD)\)?$/i, '')
-    .replace(/\s+(Name|Description|Text|Desc)$/i, '')
+    .replace(/(\s+|(?<=\d))(Name|Description|Text|Desc)$/i, '')
+    .replace(/\s*\bHierarchy L1$/i, ' Line')
     .replace(/\s*\bHierarchy\b\s*(Level\s*)?L?\s*\d*$/i, ' Category')
     .trim();
   return _KNOWN_TECH_LABELS[clean.toLowerCase().replace(/\s+/g, '')] || clean;

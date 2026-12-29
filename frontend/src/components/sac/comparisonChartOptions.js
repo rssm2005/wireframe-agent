@@ -22,23 +22,23 @@ export function stableColors(names, order, palette = DONUT_COLORS) {
   return names.map((n) => out[n]);
 }
 
-const PY_LINE = '#7C8FA8';
-const FONT = "'Inter', 'Segoe UI', system-ui, -apple-system, sans-serif";
-const INK = '#1F2D3D';
-const GREY = '#64748B';
-const STATUS_COLORS = { favorable: '#16865B', unfavorable: '#C93545' };
+export const PY_LINE = '#7C8FA8';
+export const FONT = "'Inter', 'Segoe UI', system-ui, -apple-system, sans-serif";
+export const INK = '#1F2D3D';
+export const GREY = '#64748B';
+export const STATUS_COLORS = { favorable: '#16865B', unfavorable: '#C93545' };
 
 // One text size and one bar thickness on every chart, so the cards read as one page.
-const FS = 11;
-const BAR = 11; // horizontal bars
-const COLUMN = 24; // columns
-const NAME_WIDTH = 136; // names left of horizontal bars; equal on all cards so the bars line up
-const NAME_CHARS = 21;
+export const FS = 11;
+export const BAR = 11; // horizontal bars
+export const COLUMN = 24; // columns
+export const NAME_WIDTH = 136; // names left of horizontal bars; equal on all cards so the bars line up
+export const NAME_CHARS = 21;
 
-const label = { color: INK, fontSize: FS, fontFamily: FONT };
+export const label = { color: INK, fontSize: FS, fontFamily: FONT };
 const axisLine = { lineStyle: { color: '#D5DEE8' } };
-const growthColor = (g) => STATUS_COLORS[g?.status] || GREY;
-const num = (v, fmt) => formatAxisOrTooltipValue(v, fmt, { compact: false, includeSymbol: false });
+export const growthColor = (g) => STATUS_COLORS[g?.status] || GREY;
+export const num = (v, fmt) => formatAxisOrTooltipValue(v, fmt, { compact: false, includeSymbol: false });
 
 /** Break a name into at most two lines of `n` characters; only longer names are cut. */
 export function wrapLabel(value, n) {
@@ -55,7 +55,7 @@ export function wrapLabel(value, n) {
 }
 
 /** Characters per line under each column: wide = card in the top row. */
-const columnChars = (count, wide) => Math.max(8, Math.floor((wide ? 84 : 52) / count));
+export const columnChars = (count, wide) => Math.max(8, Math.floor((wide ? 84 : 52) / count));
 
 /** True when every name fits under a column without being cut. */
 export function fitsUnderColumns(labels, wide = false) {
@@ -63,7 +63,7 @@ export function fitsUnderColumns(labels, wide = false) {
   return labels.length <= 4 && labels.every((l) => !wrapLabel(l, n).includes('…'));
 }
 
-const tooltipBox = {
+export const tooltipBox = {
   confine: true,
   backgroundColor: '#FFFFFF',
   borderColor: '#DCE4EE',
@@ -73,7 +73,7 @@ const tooltipBox = {
   extraCssText: 'box-shadow: 0 8px 24px rgba(16,45,79,0.16); border-radius: 8px;',
 };
 
-const tipRow = (name, value, color = INK) => (
+export const tipRow = (name, value, color = INK) => (
   `<div style="display:flex;justify-content:space-between;gap:18px;margin-top:4px"><span>${name}</span><strong style="color:${color};font-variant-numeric:tabular-nums">${value}</strong></div>`
 );
 
@@ -96,7 +96,7 @@ const tooltip = (view, formats, currency = '') => ({
   },
 });
 
-const valueAxis = (fmt, extra = {}) => ({
+export const valueAxis = (fmt, extra = {}) => ({
   type: 'value',
   splitNumber: 4,
   axisLabel: { ...label, color: GREY, formatter: (v) => formatAxisOrTooltipValue(v, fmt, { compact: true, includeSymbol: false }) },
@@ -106,14 +106,14 @@ const valueAxis = (fmt, extra = {}) => ({
   ...extra,
 });
 
-const categoryAxis = (labels, axisLabel = {}) => ({
+export const categoryAxis = (labels, axisLabel = {}) => ({
   type: 'category', data: labels, axisTick: { show: false }, axisLine, axisLabel: { ...label, interval: 0, ...axisLabel },
 });
 
 // Many labels (weeks, single days) are thinned out rather than turned on their side.
-const timeAxis = (labels) => categoryAxis(labels, labels.length > 13 ? { interval: 'auto', hideOverlap: true } : {});
+export const timeAxis = (labels) => categoryAxis(labels, labels.length > 13 ? { interval: 'auto', hideOverlap: true } : {});
 
-const bar = (name, data, color, extra = {}) => ({
+export const bar = (name, data, color, extra = {}) => ({
   // Fixed thickness; only a chart with very many columns may use thinner ones.
   name, data, type: 'bar', [data.length > 13 ? 'barMaxWidth' : 'barWidth']: COLUMN, barGap: '8%', cursor: 'pointer',
   itemStyle: { color, borderRadius: [4, 4, 0, 0] }, emphasis: { itemStyle: { opacity: 0.86 } }, ...extra,
@@ -126,14 +126,14 @@ const line = (name, data, color, extra = {}) => ({
 });
 
 /** Twelve months in a third-width card need thinner columns to stay apart. */
-const slimColumns = (view, wide) => (!wide && view.labels.length > 8 && view.labels.length <= 13 ? { barWidth: 15 } : {});
+export const slimColumns = (view, wide) => (!wide && view.labels.length > 8 && view.labels.length <= 13 ? { barWidth: 15 } : {});
 
 const topLabel = (fmt) => ({
   show: true, position: 'top', distance: 4, fontSize: FS, fontWeight: 600, fontFamily: FONT, color: INK,
   formatter: (p) => num(p.value, fmt),
 });
 
-const plotGrid = { left: 4, right: 10, top: 20, bottom: 2, containLabel: true };
+export const plotGrid = { left: 4, right: 10, top: 20, bottom: 2, containLabel: true };
 
 /** Months or quarters on the x axis. style: 'column_line' (CY columns, PY line) | 'line' | 'column'. */
 export function buildTrendComparison(view, { cyLabel, pyLabel, fmt, currency, style = 'column_line', color = CY_COLOR, area = false, wide = true }) {
@@ -247,23 +247,23 @@ export function buildRankedComparison(view, { cyLabel, pyLabel, fmt, currency, c
   };
 }
 
-/** Donut without legend: the card lists share and growth beside it. */
-export function buildShareDonut(slices, totalText, fmt, currency = '') {
+/** Donut (or pie) without legend: the card lists share and growth beside it. */
+export function buildShareDonut(slices, totalText, fmt, currency = '', pie = false) {
   return {
     tooltip: {
       ...tooltipBox,
       trigger: 'item',
       formatter: (p) => `<div style="font-weight:700">${p.name}</div>${tipRow('Value', `${num(p.value, fmt)}${fmt.kind === 'currency' && currency ? ` ${currency}` : ''}`)}${tipRow('Share', `${p.percent}%`)}`,
     },
-    title: {
+    title: pie ? undefined : {
       text: totalText, subtext: 'Total', left: 'center', top: 'center', itemGap: 1,
       textStyle: { color: INK, fontSize: 16, fontWeight: 700, fontFamily: FONT },
       subtextStyle: { color: GREY, fontSize: FS, fontFamily: FONT },
     },
     series: [{
-      type: 'pie', radius: ['62%', '92%'], center: ['50%', '50%'], label: { show: false }, labelLine: { show: false }, cursor: 'pointer',
+      type: 'pie', radius: [pie ? 0 : '62%', '92%'], center: ['50%', '50%'], label: { show: false }, labelLine: { show: false }, cursor: 'pointer',
       emphasis: { scaleSize: 3 },
-      itemStyle: { borderColor: '#FFFFFF', borderWidth: 2, borderRadius: 3 },
+      itemStyle: { borderColor: '#FFFFFF', borderWidth: 2, borderRadius: pie ? 0 : 3 },
       data: slices.map((s) => ({ name: s.name, value: s.value, itemStyle: { color: s.color } })),
     }],
   };

@@ -370,3 +370,56 @@ def test_measures_of_other_record_types_are_not_left_at_zero():
     assert all(r["OpenARAmount"] and r["CollectionsAmount"] and r["CollectionTargetAmount"] for r in rows)
     assert all(abs(r["CollectionVarianceAmount"] - (r["CollectionsAmount"] - r["CollectionTargetAmount"])) < 0.02 for r in rows)
     assert {r["DaysLateBand"] for r in rows} <= {"B0", "B1", "B2", "B3"}
+
+
+@pytest.mark.parametrize("asked,drawn,dimensions", [
+    # Kept as the LLM chose them.
+    (dict(chart_type="heat_map", measure="NetAmount", dimensions=["MaterialGroup", "SalesOrganization"]), "heat_map", 2),
+    (dict(chart_type="waterfall", measure="NetAmount", dimensions=["MaterialGroup"]), "waterfall", 1),
+    (dict(chart_type="pie", measure="NetAmount", dimensions=["SalesOrganization"]), "pie", 1),
+    (dict(chart_type="scatterplot", measure="NetAmount", secondary_measure="CostAmount", dimensions=["MaterialGroup"]), "scatterplot", 1),
+    (dict(chart_type="stacked_bar_column", measure="NetAmount", dimensions=["MaterialGroup", "SalesOrganization"]), "stacked_bar_column", 2),
+    # Fields missing for the type: the closest type that can be drawn.
+    (dict(chart_type="heatmap", measure="NetAmount", dimensions=["MaterialGroup"]), "bar_column", 1),
+    (dict(chart_type="bullet", measure="NetAmount", dimensions=["MaterialGroup"]), "bar_column", 1),
+    (dict(chart_type="waterfall", measure="NetAmount", dimensions=["MaterialGroup", "SalesOrganization"]), "waterfall", 1),
+])
+def test_the_chart_type_of_the_llm_is_kept_when_its_fields_fit(analyze, asked, drawn, dimensions):
+    body, _ = analyze({"charts": [{"businessTitle": "Net Sales Overview", "aggregation": "SUM", **asked}]})
+    chart = body["recommended_charts"][0]
+    assert (chart["chart_type"], len(chart["dimensions"])) == (drawn, dimensions)
+
+
+def _export(**chart):
+    res = TestClient(main.app).post("/api/v2/dashboard-view.pptx", json=_view(title="Revenue", **chart))
+    assert res.status_code == 200, res.text
+    return Presentation(io.BytesIO(res.content)).slides[0].shapes
+
+
+def test_export_waterfall_floats_its_steps_also_below_zero():
+    [chart] = [s.chart for s in _export(
+        kind="waterfall", categories=["PY", "A", "B", "CY"], axis_min=0, colors=["#A9B8CB", "#16865B", "#C93545", "#1264B8"],
+        series=[{"name": "From", "values": [0, 100, 150, 0]}, {"name": "To", "values": [100, 150, -20, -20]}],
+    ) if s.has_chart]
+    base, above, below = [list(s.values) for s in chart.plots[0].series]
+    assert base == [0, 100, 0, 0]
+    assert above == [100, 50, 150, 0]
+    assert below == [0, 0, -20, -20]
+
+
+def test_export_heat_map_is_an_editable_table():
+    [table] = [s.table for s in _export(
+        kind="heatmap", categories=["Jan", "Feb"], series=[{"name": "North", "values": [1, None]}],
+        cells=[[{"text": "1.0 K", "color": "#0B3F78", "ink": "#FFFFFF"}, {"text": ""}]],
+    ) if s.has_table]
+    assert [c.text for c in table.rows[0].cells] == ["", "Jan", "Feb"]
+    assert [c.text for c in table.rows[1].cells] == ["North", "1.0 K", ""]
+
+
+@pytest.mark.parametrize("kind,style,series", [("scatter", "column", 1), ("bullet", "column", 2), ("stacked", "stack", 2), ("stacked", "line", 2), ("donut", "pie", 1)])
+def test_export_draws_the_analysis_charts(kind, style, series):
+    [chart] = [s.chart for s in _export(
+        kind=kind, style=style, categories=["A", "B"], colors=["#1264B8", "#0E9AA7"],
+        series=[{"name": "Net", "values": [10, 20]}, {"name": "Cost", "values": [8, 12]}],
+    ) if s.has_chart]
+    assert sum(len(p.series) for p in chart.plots) == series
