@@ -273,3 +273,11 @@ def test_export_shows_every_chart_inside_the_slide_without_overlap(count, primar
         assert all(r <= l2 or r2 <= l or b <= t2 or b2 <= t for l2, t2, r2, b2 in boxes[i + 1:])
     words = " ".join(s.text_frame.text for s in shapes if s.has_text_frame)
     assert "Actual SAP records" in words and "Net Sales grew 8.6%" in words
+
+
+@pytest.mark.parametrize("label", ["SalesOrganizationName", "Sales Organization Name", "SALES_ORGANIZATION_NAME"])
+def test_generated_names_are_readable(label):
+    from types import SimpleNamespace
+    from agents.synthetic_data import SyntheticBusinessDataGenerator
+    field = SimpleNamespace(label=label, technical_name="SalesOrganizationName")
+    assert SyntheticBusinessDataGenerator._variant("Domestic Sales Germany", field, 1).lower() == "sales organization 2"

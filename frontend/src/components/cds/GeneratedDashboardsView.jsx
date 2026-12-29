@@ -746,7 +746,7 @@ const GeneratedDashboardsView = ({
     const kpiDir = kpiOn(meas)?.intelligence_decision?.business_direction;
     const growthOptions = { direction: kpiDir && kpiDir !== 'unclassified' ? kpiDir : null, isPercentMetric: fmt.kind === 'percent' };
     const view = aggregate && buildChartView({
-      split, dimension: dim, aggregate, name: measLabel, growthOptions, rank: ov.rankMode || 'all', limit: slot === 'primary' ? 8 : 6,
+      split, dimension: dim, aggregate, name: measLabel, growthOptions, rank: ov.rankMode || 'all', limit: 5,
     });
 
     let kind = 'other';
@@ -758,7 +758,7 @@ const GeneratedDashboardsView = ({
       kind = split.current.length && view.current.every((v) => (v ?? 0) >= 0) ? 'donut' : 'ranked';
     } else if (['bar_column', 'horizontal_bar', 'time_series', 'line', 'area', 'combination_column_line'].includes(type) && !secMeas) {
       if (view.grain) kind = 'trend';
-      else kind = slot === 'primary' || type === 'horizontal_bar' || !fitsUnderColumns(view.labels) ? 'ranked' : 'columns';
+      else kind = slot === 'primary' || type === 'horizontal_bar' || !fitsUnderColumns(view.labels, slot === 'primary') ? 'ranked' : 'columns';
     }
 
     // Both measures on the same axis labels; a missing bucket stays empty.
@@ -774,11 +774,12 @@ const GeneratedDashboardsView = ({
     }
     const style = type === 'line' || type === 'area' ? 'line' : type === 'bar_column' ? 'column' : 'column_line';
 
-    const unit = fmt.kind === 'currency' ? currencyCode : fmt.kind === 'percent' ? '%' : fmt.unit || '';
+    // The header already names the dashboard currency.
+    const unit = fmt.kind === 'currency' ? (currencyCode === currency ? '' : currencyCode) : fmt.kind === 'percent' ? '%' : fmt.unit || '';
     const cutNote = view && view.total > view.shown ? `${ov.rankMode === 'bottom5' ? 'Bottom' : 'Top'} ${view.shown} of ${view.total}` : '';
     return {
       ...base, kind, type, style, view, fmt, measLabel, growthOptions, secMeas, second, aggregateBy,
-      note: [unit, cutNote, kind === 'donut' ? split.cyLabel : ''].filter(Boolean).join(' · '),
+      note: [kind === 'donut' ? `Share of total, ${split.cyLabel}` : '', unit, cutNote].filter(Boolean).join(' · '),
     };
   };
 
@@ -867,7 +868,7 @@ const GeneratedDashboardsView = ({
       const opts = {
         cyLabel: split.cyLabel, pyLabel: split.pyLabel, fmt, currency: mCrcy, color: chartColor, style, area: type === 'area',
         name: model.measLabel, secondName: second?.name, second: second?.values, secondFmt: second?.fmt,
-        nameChars: defaultColSpan >= 5 ? 26 : 20,
+        wide: defaultColSpan >= 5,
       };
       const build = {
         ranked: buildRankedComparison, columns: buildColumnComparison, trend: buildTrendComparison, combo: buildMeasureCombo,
@@ -1361,7 +1362,6 @@ const GeneratedDashboardsView = ({
           subtitle={primaryAnalysis?.dashboard_profile?.subtitle || ''}
           currency={currency}
           modelId={activeModelLabels.join(' + ')}
-          updatedText={`Updated ${generatedAt.toLocaleString('en-GB', { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' })}`}
           dataToggle={(
             <div className="sac-data-toggle" role="group" aria-label="Data source mode">
               <button type="button" aria-pressed={lineageMode === 'exploratory'} onClick={() => setLineageMode('exploratory')} title="Generated sample records, not business figures">
@@ -1518,7 +1518,7 @@ const GeneratedDashboardsView = ({
                         key={kw.widget_id}
                         title={k.kpi_name}
                         value={formatted}
-                        unit={kpiUnit}
+                        unit={kpiUnit === currency ? '' : kpiUnit}
                         comparison={priorText}
                         delta={change.label}
                         historicalValues={history}
@@ -1634,6 +1634,7 @@ const GeneratedDashboardsView = ({
                 <div className="sac-insight-banner">
                   <span className="sac-insight-label">Key insight</span>
                   <span>{insightText}.</span>
+                  <span className="sac-updated">Updated {generatedAt.toLocaleString('en-GB', { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' })}</span>
                 </div>
               )}
             </div>

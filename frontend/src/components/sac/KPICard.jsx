@@ -31,8 +31,8 @@ function normalizeStatus(status, tone, delta) {
  *
  * Fixed uniform layout contract across all 10 dashboard pages:
  * - Top row:    KPI title (left) + currency/unit (right)
- * - Main row:   Large tabular KPI value (left) + compact KPITrendIndicator (right)
- * - Bottom row: Comparison/context (left) + signed variance badge (right)
+ * - Main row:   Large tabular KPI value with the signed growth badge directly beside it
+ * - Bottom row: Comparison/context (left) + compact KPITrendIndicator (right)
  *
  * Sparkline, arrowhead, and variance badge always share the exact same semantic colour.
  */
@@ -116,13 +116,8 @@ const KPICard = ({
           {isUnavailable ? 'Not available' : value}
           {!isUnavailable && displayUnit && <span className="sac-kpi-unit">{displayUnit}</span>}
         </span>
-        {!isUnavailable && Array.isArray(series) && series.length >= 2 && (
-          <KPITrendIndicator
-            historicalValues={series}
-            performanceStatus={resolved.performanceStatus}
-            trendDirection={trendDirection || resolved.trendDirection}
-            color={resolved.color}
-          />
+        {!isUnavailable && varianceText && (
+          <span className={`sac-kpi-delta ${statusClass}`}>{varianceText}</span>
         )}
       </div>
 
@@ -130,12 +125,13 @@ const KPICard = ({
         <span className="sac-kpi-comp" title={isUnavailable ? unavailableReason : comparison}>
           {isUnavailable ? unavailableReason : comparison}
         </span>
-        {!isUnavailable && varianceText && (
-          <span
-            className={`sac-kpi-delta ${statusClass}`}
-          >
-            {varianceText}
-          </span>
+        {!isUnavailable && Array.isArray(series) && series.length >= 2 && (
+          <KPITrendIndicator
+            historicalValues={series}
+            performanceStatus={resolved.performanceStatus}
+            trendDirection={trendDirection || resolved.trendDirection}
+            color={resolved.color}
+          />
         )}
       </div>
     </article>

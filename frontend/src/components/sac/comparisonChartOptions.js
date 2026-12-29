@@ -28,7 +28,14 @@ const INK = '#1F2D3D';
 const GREY = '#64748B';
 const STATUS_COLORS = { favorable: '#16865B', unfavorable: '#C93545' };
 
-const label = { color: INK, fontSize: 11, fontFamily: FONT };
+// One text size and one bar thickness on every chart, so the cards read as one page.
+const FS = 11;
+const BAR = 11; // horizontal bars
+const COLUMN = 24; // columns
+const NAME_WIDTH = 136; // names left of horizontal bars; equal on all cards so the bars line up
+const NAME_CHARS = 21;
+
+const label = { color: INK, fontSize: FS, fontFamily: FONT };
 const axisLine = { lineStyle: { color: '#D5DEE8' } };
 const growthColor = (g) => STATUS_COLORS[g?.status] || GREY;
 const num = (v, fmt) => formatAxisOrTooltipValue(v, fmt, { compact: false, includeSymbol: false });
@@ -47,9 +54,12 @@ export function wrapLabel(value, n) {
   return two.map((l) => (l.length > n + 3 ? `${l.slice(0, n + 2)}…` : l)).join('\n');
 }
 
+/** Characters per line under each column: wide = card in the top row. */
+const columnChars = (count, wide) => Math.max(8, Math.floor((wide ? 84 : 52) / count));
+
 /** True when every name fits under a column without being cut. */
-export function fitsUnderColumns(labels) {
-  const n = labels.length <= 2 ? 24 : labels.length === 3 ? 17 : 13;
+export function fitsUnderColumns(labels, wide = false) {
+  const n = columnChars(labels.length, wide);
   return labels.length <= 4 && labels.every((l) => !wrapLabel(l, n).includes('…'));
 }
 
@@ -89,7 +99,7 @@ const tooltip = (view, formats, currency = '') => ({
 const valueAxis = (fmt, extra = {}) => ({
   type: 'value',
   splitNumber: 4,
-  axisLabel: { ...label, color: GREY, fontSize: 10.5, formatter: (v) => formatAxisOrTooltipValue(v, fmt, { compact: true, includeSymbol: false }) },
+  axisLabel: { ...label, color: GREY, formatter: (v) => formatAxisOrTooltipValue(v, fmt, { compact: true, includeSymbol: false }) },
   splitLine: { lineStyle: { color: '#EDF1F6' } },
   axisLine: { show: false },
   axisTick: { show: false },
@@ -104,7 +114,8 @@ const categoryAxis = (labels, axisLabel = {}) => ({
 const timeAxis = (labels) => categoryAxis(labels, labels.length > 13 ? { interval: 'auto', hideOverlap: true } : {});
 
 const bar = (name, data, color, extra = {}) => ({
-  name, data, type: 'bar', barMaxWidth: 26, barGap: '10%', barCategoryGap: '36%', cursor: 'pointer',
+  // Fixed thickness; only a chart with very many columns may use thinner ones.
+  name, data, type: 'bar', [data.length > 13 ? 'barMaxWidth' : 'barWidth']: COLUMN, barGap: '8%', cursor: 'pointer',
   itemStyle: { color, borderRadius: [4, 4, 0, 0] }, emphasis: { itemStyle: { opacity: 0.86 } }, ...extra,
 });
 
@@ -115,7 +126,7 @@ const line = (name, data, color, extra = {}) => ({
 });
 
 const topLabel = (fmt) => ({
-  show: true, position: 'top', distance: 4, fontSize: 10.5, fontWeight: 600, fontFamily: FONT, color: INK,
+  show: true, position: 'top', distance: 4, fontSize: FS, fontWeight: 600, fontFamily: FONT, color: INK,
   formatter: (p) => num(p.value, fmt),
 });
 
@@ -126,11 +137,16 @@ export function buildTrendComparison(view, { cyLabel, pyLabel, fmt, currency, st
   const few = view.labels.length <= 5 && style !== 'line';
   const current = style === 'line'
     ? line(cyLabel, view.current, color, { lineStyle: { width: 2.8, color } })
-    : bar(cyLabel, view.current, color, { barMaxWidth: 34, ...(few ? { label: topLabel(fmt) } : {}) });
+    : bar(cyLabel, view.current, color, few ? { label: topLabel(fmt) } : {});
   if (area) current.areaStyle = { color, opacity: 0.12 };
   const series = [current];
   if (view.hasPrior) {
-    if (style === 'column') series.unshift(bar(pyLabel, view.prior, PY_COLOR));
+    if (style === 'column') {
+      // Twelve months side by side need half the width per year.
+      const half = view.labels.length > 6 ? { barWidth: COLUMN / 2 } : {};
+      Object.assign(current, half);
+      series.unshift(bar(pyLabel, view.prior, PY_COLOR, half));
+    }
     else series.push(line(pyLabel, view.prior, PY_LINE, style === 'line' ? { z: 2, lineStyle: { width: 2, color: PY_LINE, type: 'dashed' } } : {}));
   }
   return {
@@ -143,34 +159,34 @@ export function buildTrendComparison(view, { cyLabel, pyLabel, fmt, currency, st
 }
 
 /** Two measures of the current year: columns for the first, a line for the second. */
-export function buildMeasureCombo(view, { name, secondName, second, fmt, secondFmt, currency, color = CY_COLOR }) {
+export function buildMeasureCombo(view, { name, secondName, second, fmt, secondFmt, currency, color = CY_COLOR, wide = false }) {
   const sameScale = fmt.kind === secondFmt.kind && (fmt.unit || '') === (secondFmt.unit || '');
-  const names = view.grain ? timeAxis(view.labels) : categoryAxis(view.labels, { formatter: (v) => wrapLabel(v, view.labels.length > 5 ? 11 : 16), lineHeight: 13 });
+  const names = view.grain ? timeAxis(view.labels) : categoryAxis(view.labels, { formatter: (v) => wrapLabel(v, columnChars(view.labels.length, wide)), lineHeight: 14 });
   return {
     tooltip: tooltip(view, { [name]: fmt, [secondName]: secondFmt }, currency),
     grid: plotGrid,
     xAxis: names,
     yAxis: sameScale ? valueAxis(fmt) : [valueAxis(fmt), valueAxis(secondFmt, { splitLine: { show: false } })],
     series: [
-      bar(name, view.current, color, { barMaxWidth: 34 }),
+      bar(name, view.current, color),
       line(secondName, second, SECOND_COLOR, sameScale ? {} : { yAxisIndex: 1 }),
     ],
   };
 }
 
 /** Up to four categories as grouped columns with the growth under each name. */
-export function buildColumnComparison(view, { cyLabel, pyLabel, fmt, currency, color = CY_COLOR }) {
+export function buildColumnComparison(view, { cyLabel, pyLabel, fmt, currency, color = CY_COLOR, wide = false }) {
   const count = view.labels.length;
-  const series = [bar(cyLabel, view.current, color, { barMaxWidth: 38, label: topLabel(fmt) })];
-  if (view.hasPrior) series.unshift(bar(pyLabel, view.prior, PY_COLOR, { barMaxWidth: 38 }));
-  const chars = count <= 2 ? 24 : count === 3 ? 17 : 13;
+  const series = [bar(cyLabel, view.current, color, { label: topLabel(fmt) })];
+  if (view.hasPrior) series.unshift(bar(pyLabel, view.prior, PY_COLOR));
+  const chars = columnChars(count, wide);
   const tone = (g) => ({ favorable: 'up', unfavorable: 'down' }[g?.status] || 'flat');
-  const rich = { fontWeight: 700, fontSize: 11, fontFamily: FONT, lineHeight: 15 };
+  const rich = { fontWeight: 600, fontSize: FS, fontFamily: FONT, lineHeight: 15 };
   return {
     tooltip: tooltip(view, { [cyLabel]: fmt, [pyLabel]: fmt }, currency),
     grid: plotGrid,
     xAxis: categoryAxis(view.labels, {
-      lineHeight: 13,
+      lineHeight: 14,
       margin: 6,
       formatter: (v, i) => {
         const g = view.growth[i];
@@ -187,32 +203,35 @@ export function buildColumnComparison(view, { cyLabel, pyLabel, fmt, currency, c
   };
 }
 
-/** Ranked horizontal bars with the growth in a column on the right. */
-export function buildRankedComparison(view, { cyLabel, pyLabel, fmt, currency, color = CY_COLOR, nameChars = 24 }) {
-  const count = view.labels.length;
-  const style = { barMaxWidth: 13, barCategoryGap: count > 6 ? '24%' : '32%', barGap: '6%' };
-  const radius = [0, 4, 4, 0];
+/**
+ * Ranked horizontal bars with the growth in a column on the right. Names, bars and growth start at
+ * the same place on every card, and the largest bar always fills the same share of the card.
+ */
+export function buildRankedComparison(view, { cyLabel, pyLabel, fmt, currency, color = CY_COLOR }) {
+  const itemStyle = (c) => ({ color: c, borderRadius: [0, 3, 3, 0] });
+  const size = { barWidth: BAR, barGap: '8%' };
   const series = [bar(cyLabel, view.current, color, {
-    ...style,
-    itemStyle: { color, borderRadius: radius },
-    label: { show: true, position: 'right', fontSize: 10.5, fontWeight: 600, fontFamily: FONT, color: INK, formatter: (p) => num(p.value, fmt) },
+    ...size,
+    itemStyle: itemStyle(color),
+    label: { show: true, position: 'right', fontSize: FS, fontWeight: 600, fontFamily: FONT, color: INK, formatter: (p) => num(p.value, fmt) },
   })];
-  if (view.hasPrior) series.push(bar(pyLabel, view.prior, PY_COLOR, { ...style, itemStyle: { color: PY_COLOR, borderRadius: radius } }));
-  const names = { ...categoryAxis(view.labels, { formatter: (v) => wrapLabel(v, nameChars), lineHeight: 11.5, fontSize: 10.5 }), inverse: true };
+  if (view.hasPrior) series.push(bar(pyLabel, view.prior, PY_COLOR, { ...size, itemStyle: itemStyle(PY_COLOR) }));
+  const largest = Math.max(...view.current, ...(view.hasPrior ? view.prior : []).map((v) => v ?? 0));
+  const names = { ...categoryAxis(view.labels, { formatter: (v) => wrapLabel(v, NAME_CHARS), lineHeight: 12, margin: 8 }), inverse: true };
   const growthAxis = {
     type: 'category', inverse: true, position: 'right', data: view.labels.map((_, i) => i),
     axisLine: { show: false }, axisTick: { show: false },
     axisLabel: {
-      interval: 0, fontSize: 11, fontWeight: 700, fontFamily: FONT, margin: 8,
+      interval: 0, fontSize: FS, fontWeight: 600, fontFamily: FONT, align: 'right', margin: 52,
       color: (_, i) => growthColor(view.growth[i]),
       formatter: (i) => view.growth[Number(i)]?.label || '–',
     },
   };
   return {
     tooltip: tooltip(view, { [cyLabel]: fmt, [pyLabel]: fmt }, currency),
-    grid: { left: 4, right: view.hasPrior ? 4 : 20, top: 4, bottom: 2, containLabel: true },
-    // Leaves room for the value after the longest bar.
-    xAxis: { type: 'value', show: false, boundaryGap: ['0%', '16%'] },
+    grid: { left: NAME_WIDTH, right: 54, top: 2, bottom: 2, containLabel: false },
+    // The room after the largest bar holds its value.
+    xAxis: { type: 'value', show: false, ...(largest > 0 ? { max: largest * 1.28 } : {}) },
     yAxis: view.hasPrior ? [names, growthAxis] : [names],
     series,
   };
@@ -228,8 +247,8 @@ export function buildShareDonut(slices, totalText, fmt, currency = '') {
     },
     title: {
       text: totalText, subtext: 'Total', left: 'center', top: 'center', itemGap: 1,
-      textStyle: { color: INK, fontSize: 15, fontWeight: 700, fontFamily: FONT },
-      subtextStyle: { color: GREY, fontSize: 10.5, fontFamily: FONT },
+      textStyle: { color: INK, fontSize: 16, fontWeight: 700, fontFamily: FONT },
+      subtextStyle: { color: GREY, fontSize: FS, fontFamily: FONT },
     },
     series: [{
       type: 'pie', radius: ['62%', '92%'], center: ['50%', '50%'], label: { show: false }, labelLine: { show: false }, cursor: 'pointer',

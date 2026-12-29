@@ -219,7 +219,7 @@ def _chart(slide, tile: ChartTile, x, y, w, h):
     if tile.kind == "ranked":  # one line each: two-line names do not fit beside thin bars
         labels = [textwrap.shorten(c, 34, placeholder="…") for c in tile.categories]
     else:
-        chars = max(9, int(w * 13 / len(tile.categories)))
+        chars = max(9, int(w * 15 / len(tile.categories)))
         labels = ["\n".join(textwrap.wrap(c, chars, max_lines=2, placeholder="…")) or c for c in tile.categories]
     if tile.kind == "columns" and any(g.label for g in tile.growth):
         labels = [f"{c}\n{g.label}" for c, g in zip(labels, tile.growth)]
@@ -266,7 +266,7 @@ def _chart(slide, tile: ChartTile, x, y, w, h):
 def _grid(count: int, primary: int) -> List[List[float]]:
     """Relative chart widths per row, as on screen: row 1 for the primary charts, then rows of up to three."""
     primary = min(primary, count)
-    rows = [[1.3, 1.0] if primary == 2 else [1.0]] if primary else []
+    rows = [[1.0] * primary] if primary else []
     rest = count - primary
     per_row = 2 if rest == 4 else 3
     while rest > 0:
@@ -307,9 +307,12 @@ def render_view(view: DashboardView) -> bytes:
             rect(slide, x, y, kw - 0.1, 0.045, BLUE)
             text(slide, x + 0.13, y + 0.08, kw - 0.3, 0.22, _short(k.title, kw - 0.3), 9, GREY, True)
             text(slide, x + 0.13, y + 0.32, kw - 0.7, 0.36, k.value, 20 if len(k.value) < 9 else 15, DARK, True)
-            text(slide, x + kw - 0.7, y + 0.36, 0.48, 0.3, k.unit, 8, GREY, align=3)
+            size = 20 if len(k.value) < 9 else 15
+            beside = 0.21 + len(k.value) * size * 0.0078  # growth directly after the value
+            text(slide, x + beside, y + 0.36, 0.8, 0.3, k.growth, 9.5, _tone(k.status), True)
+            if k.unit != view.currency:
+                text(slide, x + kw - 0.7, y + 0.69, 0.48, 0.2, k.unit, 8, GREY, align=3)
             text(slide, x + 0.13, y + 0.69, kw - 1, 0.2, _short(k.prior, kw - 1, 8), 8, GREY)
-            text(slide, x + kw - 0.95, y + 0.69, 0.75, 0.2, k.growth, 9.5, _tone(k.status), True, 3)
         y += 1.05
 
     bottom = 6.78 if view.insight else 7.12

@@ -5,7 +5,6 @@ const DashboardHeader = ({
   pageTitle = '',
   subtitle = '',
   dataToggle = null,
-  updatedText = '',
   currency = '',
   modelId = '',
   isEditMode = false,
@@ -37,7 +36,7 @@ const DashboardHeader = ({
       </div>
 
       <div className="sac-header-right">
-        <span className="sac-header-source">{[currency && `All values in ${currency}`, updatedText].filter(Boolean).join('  ·  ')}</span>
+        <span className="sac-header-source">{currency && `All values in ${currency}`}</span>
         {dataToggle}
         <div className="sac-header-actions">
           {onToggleEditMode && (

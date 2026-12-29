@@ -343,7 +343,9 @@ class SyntheticBusinessDataGenerator:
 
     @staticmethod
     def _variant(value: Any, field: ClassifiedField, k: int) -> Any:
-        label = (field.label or field.technical_name).strip()
+        # "SalesOrganizationName" reads as "Sales Organization 2" in charts.
+        label = re.sub(r"(?<=[a-z0-9])(?=[A-Z])|_", " ", (field.label or field.technical_name).strip())
+        label = re.sub(r"\s+(?:name|text|description|desc|code|id)$", "", label, flags=re.IGNORECASE)
         if _blank(value):
             return f"{label} {k + 1}"
         if k == 0:

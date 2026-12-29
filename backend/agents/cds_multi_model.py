@@ -320,7 +320,7 @@ class ChartRecommendationService:
                 "'Product Line' not 'Material Group' or 'Hierarchy L1', 'Sales Region' not 'Sales Organization', 'Net Sales' not 'Net Amount'. "
                 "No currency codes, no abbreviations, no words like 'flat', 'query', 'view', 'item' or 'CDS'.\n"
                 "   - Also return `dashboard_title` (2-5 words naming the business topic, e.g. 'Sales and Margin Performance') and "
-                "`dashboard_subtitle` (max 80 characters, what the reader learns), under the same rules.\n"
+                "`dashboard_subtitle` (max 55 characters, what the reader learns), under the same rules.\n"
                 "Charts with a time dimension or a category show the current year next to the prior year, with growth %. "
                 "Use the provided coarse cardinality buckets (`low`, `medium`, `high`) to avoid dimensions with too many values.\n"
                 "9. Return ONLY valid JSON: {\"dashboard_title\": ..., \"dashboard_subtitle\": ..., \"count_rationale\": ..., "
@@ -379,7 +379,7 @@ class ChartRecommendationService:
                 names = [f.technical_name for f in model.fields]
                 self.last_dashboard_profile = {
                     "title": clean_dashboard_text(parsed.get("dashboard_title"), 48, names),
-                    "subtitle": clean_dashboard_text(parsed.get("dashboard_subtitle"), 90, names),
+                    "subtitle": clean_dashboard_text(parsed.get("dashboard_subtitle"), 60, names),
                     "count_rationale": clean_dashboard_text(parsed.get("count_rationale"), 240, names),
                 }
             if isinstance(raw_list, list):

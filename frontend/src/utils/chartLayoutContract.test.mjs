@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { stableColors } from '../components/sac/comparisonChartOptions.js';
+import { buildRankedComparison, stableColors } from '../components/sac/comparisonChartOptions.js';
 import { groupAnalyticalChartsByStoryLayer, supportingColumns } from './chartLayoutContract.js';
 
 test('Explicit story_layer grouping handles unexpected Gemini order accurately', () => {
@@ -57,4 +57,17 @@ test('A donut slice keeps its colour when a filter changes the order', () => {
   assert.deepEqual(stableColors(order, order, palette), palette);
   assert.deepEqual(stableColors(['Online Shop', 'Distributors'], order, palette), ['teal', 'blue']);
   assert.equal(new Set(stableColors(['a', 'd', 'Other (2)'], ['a', 'b', 'c', 'd'], palette)).size, 3);
+});
+
+test('Ranked charts share bar thickness, start position and longest bar length', () => {
+  const fmt = { kind: 'number', unit: '' };
+  const make = (current, prior, wide) => buildRankedComparison(
+    { labels: current.map((_, i) => `Item ${i}`), current, prior, hasPrior: true, growth: current.map(() => ({ label: '+1.0%', status: 'favorable' })) },
+    { cyLabel: 'CY', pyLabel: 'PY', fmt, wide },
+  );
+  const a = make([809, 658], [700, 640], false);
+  const b = make([69800, 3300], [71000, 3000], true);
+  assert.equal(a.grid.left, b.grid.left);
+  assert.deepEqual([...a.series, ...b.series].map((s) => s.barWidth), Array(4).fill(a.series[0].barWidth));
+  assert.ok(Math.abs(809 / a.xAxis.max - 71000 / b.xAxis.max) < 1e-9);
 });
