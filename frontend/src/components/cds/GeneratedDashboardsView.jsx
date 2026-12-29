@@ -24,6 +24,8 @@ import {
 import {
   MONTHS, buildChartView, buildKpiView, growth, monthOf, monthRangeLabel, monthlyHistory, resolvePeriodFields, splitCurrentPrior, timeGrain, visibleDimensions,
 } from '../../utils/dashboardViewModel';
+import { scaleOption } from '../../utils/chartScale';
+import { useDashboardScale } from '../../utils/dashboardScale';
 import { groupAnalyticalChartsByStoryLayer, supportingColumns } from '../../utils/chartLayoutContract';
 import {
   evaluateKpiWithStatus,
@@ -79,6 +81,7 @@ const GeneratedDashboardsView = ({
   apiBase = '',
 }) => {
   const [activeIdx, setActiveIdx] = useState(0);
+  const scale = useDashboardScale();
   const [lineageMode, setLineageMode] = useState('exploratory'); // 'exploratory' | 'actual'
   const [isEditMode, setIsEditMode] = useState(false);
   const [showUnsavedModal, setShowUnsavedModal] = useState(false);
@@ -873,7 +876,7 @@ const GeneratedDashboardsView = ({
       const build = {
         ranked: buildRankedComparison, columns: buildColumnComparison, trend: buildTrendComparison, combo: buildMeasureCombo,
       }[model.kind];
-      const option = build(view, opts);
+      const option = scaleOption(build(view, opts), scale);
       return (
         <ChartCard
           key={cw.widget_id}
@@ -894,7 +897,7 @@ const GeneratedDashboardsView = ({
           <div className="sac-donut-split">
             <div className="sac-donut-plot">
               <ReactECharts
-                option={buildShareDonut(slices, formatAxisOrTooltipValue(total, fmt, { includeSymbol: false }), fmt, mCrcy)}
+                option={scaleOption(buildShareDonut(slices, formatAxisOrTooltipValue(total, fmt, { includeSymbol: false }), fmt, mCrcy), scale)}
                 notMerge={true}
                 style={{ height: '100%', width: '100%' }}
                 opts={{ renderer: 'svg' }}
@@ -1356,7 +1359,7 @@ const GeneratedDashboardsView = ({
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', flex: 1, minWidth: 0, width: '100%', height: '100%', overflow: 'hidden' }}>
-      <div className="sac-shell">
+      <div className="sac-shell" style={{ '--text-scale': scale.text }}>
         <DashboardHeader
           pageTitle={activeDash.name}
           subtitle={primaryAnalysis?.dashboard_profile?.subtitle || ''}
@@ -1634,7 +1637,7 @@ const GeneratedDashboardsView = ({
                 <div className="sac-insight-banner">
                   <span className="sac-insight-label">Key insight</span>
                   <span>{insightText}.</span>
-                  <span className="sac-updated">Updated {generatedAt.toLocaleString('en-GB', { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' })}</span>
+                  <span className="sac-updated">{currency && <span className="sac-updated-currency">All values in {currency} · </span>}Updated {generatedAt.toLocaleString('en-GB', { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' })}</span>
                 </div>
               )}
             </div>

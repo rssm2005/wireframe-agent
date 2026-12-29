@@ -24,11 +24,7 @@ const DashboardHeader = ({
       <div className="sac-header-left">
         <span className="sac-brand-group">
           <img src="/Yash.png" alt="YASH Technologies" className="sac-yash-logo" />
-          <span className="sac-brand-text-wrap">
-            <span className="sac-brand-mark">SAP Analytics Cloud</span>
-          </span>
         </span>
-        <span className="sac-brand-divider" />
         <div className="sac-header-titles" title={modelId ? `Source: ${modelId}` : undefined}>
           <h1 className="sac-header-title">{pageTitle}</h1>
           {subtitle && <p className="sac-header-subtitle">{subtitle}</p>}

@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { buildRankedComparison, stableColors } from '../components/sac/comparisonChartOptions.js';
+import { scaleFor, scaleOption } from './chartScale.js';
 import { groupAnalyticalChartsByStoryLayer, supportingColumns } from './chartLayoutContract.js';
 
 test('Explicit story_layer grouping handles unexpected Gemini order accurately', () => {
@@ -70,4 +71,11 @@ test('Ranked charts share bar thickness, start position and longest bar length',
   assert.equal(a.grid.left, b.grid.left);
   assert.deepEqual([...a.series, ...b.series].map((s) => s.barWidth), Array(4).fill(a.series[0].barWidth));
   assert.ok(Math.abs(809 / a.xAxis.max - 71000 / b.xAxis.max) < 1e-9);
+});
+
+test('Chart content grows with the window and is never shrunk', () => {
+  assert.deepEqual(scaleFor(900, 450), { mark: 1, text: 1 });
+  assert.deepEqual(scaleFor(2800, 1400), { mark: 2, text: 1.5 });
+  const big = scaleOption({ grid: { left: 100 }, title: { left: 'center' }, series: [{ barWidth: 10, data: [10], label: { fontSize: 10 } }] }, { mark: 2, text: 1.5 });
+  assert.deepEqual(big, { grid: { left: 150 }, title: { left: 'center' }, series: [{ barWidth: 20, data: [10], label: { fontSize: 15 } }] });
 });

@@ -31,8 +31,8 @@ function normalizeStatus(status, tone, delta) {
  *
  * Fixed uniform layout contract across all 10 dashboard pages:
  * - Top row:    KPI title (left) + currency/unit (right)
- * - Main row:   Large tabular KPI value with the signed growth badge directly beside it
- * - Bottom row: Comparison/context (left) + compact KPITrendIndicator (right)
+ * - Left:       Large tabular KPI value above the comparison/context
+ * - Beside it:  KPITrendIndicator above the signed growth badge
  *
  * Sparkline, arrowhead, and variance badge always share the exact same semantic colour.
  */
@@ -111,21 +111,19 @@ const KPICard = ({
         </div>
       </div>
 
-      <div className="sac-kpi-mid">
+      <div className="sac-kpi-body">
+      <div className="sac-kpi-figures">
         <span className={`sac-kpi-value ${isUnavailable ? 'muted' : ''}`}>
           {isUnavailable ? 'Not available' : value}
           {!isUnavailable && displayUnit && <span className="sac-kpi-unit">{displayUnit}</span>}
         </span>
-        {!isUnavailable && varianceText && (
-          <span className={`sac-kpi-delta ${statusClass}`}>{varianceText}</span>
-        )}
-      </div>
-
-      <div className="sac-kpi-bottom">
         <span className="sac-kpi-comp" title={isUnavailable ? unavailableReason : comparison}>
           {isUnavailable ? unavailableReason : comparison}
         </span>
-        {!isUnavailable && Array.isArray(series) && series.length >= 2 && (
+      </div>
+      {!isUnavailable && (varianceText || series?.length >= 2) && (
+      <div className="sac-kpi-growth">
+        {Array.isArray(series) && series.length >= 2 && (
           <KPITrendIndicator
             historicalValues={series}
             performanceStatus={resolved.performanceStatus}
@@ -133,6 +131,9 @@ const KPICard = ({
             color={resolved.color}
           />
         )}
+        {varianceText && <span className={`sac-kpi-delta ${statusClass}`}>{varianceText}</span>}
+      </div>
+      )}
       </div>
     </article>
   );

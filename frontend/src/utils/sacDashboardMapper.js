@@ -453,7 +453,8 @@ export function humanizeTechnicalField(raw = '') {
 export function resolveBusinessChartTitle(chart = {}, classifiedModel = null) {
   const rawTitle = String(chart.businessTitle || chart.title || '').trim();
   const hasTechToken = !rawTitle || /_|[a-z][A-Z]{1,}/.test(rawTitle) && /\b[A-Za-z0-9]*[a-z][A-Z][A-Za-z0-9]{4,}\b/.test(rawTitle);
-  if (rawTitle && !hasTechToken) return rawTitle;
+  // "… by Sales Organization Name" -> "… by Sales Organization"
+  if (rawTitle && !hasTechToken) return rawTitle.replace(/( by .+?) (?:Name|Description|Text)$/i, '$1').replace(/^Net Sales Revenue\b/i, 'Net Sales');
 
   const fields = classifiedModel?.fields || [];
   const mObj = fields.find((f) => f.technical_name === chart.measure);
