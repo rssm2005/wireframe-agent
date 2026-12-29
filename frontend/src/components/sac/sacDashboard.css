@@ -2662,25 +2662,6 @@
 .sac-header-source { font-size: 0.7rem; color: #B9CCE2; white-space: pre; margin-right: 6px; }
 .sac-shell .sac-header-btn { height: 28px; border-radius: 6px; }
 
-.sac-data-toggle {
-  display: inline-flex;
-  padding: 2px;
-  border-radius: 7px;
-  background: rgba(255, 255, 255, 0.12);
-}
-.sac-data-toggle button {
-  border: none;
-  background: transparent;
-  color: #D5E2F0;
-  font-size: 0.7rem;
-  font-weight: 600;
-  padding: 4px 10px;
-  border-radius: 5px;
-  cursor: pointer;
-  white-space: nowrap;
-}
-.sac-data-toggle button[aria-pressed='true'] { background: #FFFFFF; color: #0F2747; }
-
 .sac-shell .sac-nav-tab { font-size: 0.78rem; }
 
 /* Canvas */
@@ -2776,8 +2757,7 @@
 .sac-shell .sac-compact-filter-btn,
 .sac-shell .sac-compact-filter-name,
 .sac-shell .sac-compact-filter-val,
-.sac-shell .sac-header-btn,
-.sac-shell .sac-data-toggle button { font-size: calc(12px * var(--text-scale, 1)); }
+.sac-shell .sac-header-btn { font-size: calc(12px * var(--text-scale, 1)); }
 .sac-shell .sac-card-title,
 .sac-shell .sac-card:hover .sac-card-title { font-size: calc(14px * var(--text-scale, 1)); line-height: calc(18px * var(--text-scale, 1)); }
 .sac-shell .sac-header-title { font-size: calc(16px * var(--text-scale, 1)); }

@@ -1,8 +1,8 @@
-/** Geometry of the small growth arrow in a KPI card: a few months as a zig-zag, then an arrow. */
+/** Geometry of the small growth arrow in a KPI card: growth of a few months as a zig-zag, then an arrow. */
 export const GROWTH_ARROW = { width: 72, height: 30 };
 
-const BODY_POINTS = 4;
-const BODY_END = 47; // the arrow itself runs from here to the tip
+const BODY_POINTS = 5;
+const BODY_END = 50; // the arrow itself runs from here to the tip
 const HEAD = 7;
 
 /**

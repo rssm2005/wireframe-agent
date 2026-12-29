@@ -9,6 +9,9 @@ const isFilterActive = (val) => {
   return true;
 };
 
+// 2025-06-30 -> 30.06.25, short enough for the filter box.
+const shortDate = (iso) => (iso ? String(iso).replace(/^\d{2}(\d{2})-(\d{2})-(\d{2})$/, '$3.$2.$1') : '…');
+
 const formatSummaryValue = (val, defaultText, optionText = String) => {
   if (Array.isArray(val)) {
     if (val.length === 0) return defaultText;
@@ -16,7 +19,7 @@ const formatSummaryValue = (val, defaultText, optionText = String) => {
   }
   if (typeof val === 'object' && val !== null) {
     if (!val.start && !val.end) return defaultText;
-    return `${val.start || '…'} → ${val.end || '…'}`;
+    return `${shortDate(val.start)} – ${shortDate(val.end)}`;
   }
   if (!val || val === 'ALL') return defaultText;
   if (val === 'X' || val === true) return 'Active Only';

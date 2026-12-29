@@ -22,7 +22,7 @@ import {
   filterRowsByLinkedSelections,
 } from '../../utils/linkedAnalysisManager';
 import {
-  MONTHS, buildChartView, buildKpiView, growth, monthOf, monthRangeLabel, monthlyHistory, inPeriod, resolvePeriodFields, splitCurrentPrior, timeGrain, visibleDimensions,
+  MONTHS, buildChartView, buildKpiView, growth, monthOf, monthRangeLabel, monthlyGrowth, inPeriod, yearMonthOf, resolvePeriodFields, splitCurrentPrior, timeGrain, visibleDimensions,
 } from '../../utils/dashboardViewModel';
 import { scaleOption } from '../../utils/chartScale';
 import { useDashboardScale } from '../../utils/dashboardScale';
@@ -63,11 +63,7 @@ import EChart from '../sac/EChart';
 const isPicked = (val) => (Array.isArray(val) ? val.length > 0 : Boolean(val) && val !== 'ALL');
 
 /** Rows for the active dashboard mode: 'exploratory' (synthetic preview) or 'actual' (local SAP rows). */
-const sampleRowsOf = (an, mode = 'exploratory') => {
-  if (mode === 'actual') {
-    if (Array.isArray(an?.actual_rows) && an.actual_rows.length > 0) return an.actual_rows;
-    return (an?.exploratory_rows || []).filter((r) => r.__lineage === 'actual');
-  }
+const sampleRowsOf = (an) => {
   return an?.synthetic_rows?.length
     ? an.synthetic_rows
     : (an?.exploratory_rows || []).filter((r) => r.__lineage === 'synthetic');
@@ -82,7 +78,6 @@ const GeneratedDashboardsView = ({
 }) => {
   const [activeIdx, setActiveIdx] = useState(0);
   const scale = useDashboardScale();
-  const [lineageMode, setLineageMode] = useState('exploratory'); // 'exploratory' | 'actual'
   const [isEditMode, setIsEditMode] = useState(false);
   const [showUnsavedModal, setShowUnsavedModal] = useState(false);
   const [generatedAt] = useState(() => new Date());
@@ -145,7 +140,7 @@ const GeneratedDashboardsView = ({
     () => resolveModelSemantics(primaryAnalysis?.classified_model, { kpis: [] }),
     [primaryAnalysis],
   );
-  const allPrimaryRows = useMemo(() => sampleRowsOf(primaryAnalysis, lineageMode), [primaryAnalysis, lineageMode]);
+  const allPrimaryRows = useMemo(() => sampleRowsOf(primaryAnalysis), [primaryAnalysis]);
   const filterSlots = useMemo(() => {
     const dims = (primaryAnalysis?.classified_model?.dimensions || []).filter((d) => !d.is_hidden);
     const seenFields = new Set();
@@ -189,6 +184,7 @@ const GeneratedDashboardsView = ({
     if (rawVal === null || rawVal === undefined) return '';
     const s = String(rawVal).trim();
     if (!s) return '';
+    if (gran === 'year_month') return yearMonthOf(s) || s;
     if (gran === 'year') {
       const m = s.match(/(\d{4})/);
       return m ? m[1] : s;
@@ -214,29 +210,25 @@ const GeneratedDashboardsView = ({
       const merged = { ...flt, ...(overrides[flt.filter_id] || {}) };
       const field = merged.derivedFromDateField || merged.technicalFieldName;
       const modelRows = merged.source_model_id
-        ? sampleRowsOf(getAnalysisForModel(merged.source_model_id), lineageMode)
+        ? sampleRowsOf(getAnalysisForModel(merged.source_model_id))
         : allPrimaryRows;
-      const opts = Array.from(
-        new Set(
-          modelRows
-            .map((r) => extractGranularVal(r?.[field], merged.derivedGranularity))
-            .filter((v) => v !== ''),
-        ),
-      ).sort();
-      const yearMonths = !merged.derivedGranularity && opts.length > 0 && opts.every((o) => /^(19|20)\d{2}-?(0[1-9]|1[0-2])$/.test(o));
+      const raw = modelRows.map((r) => r?.[field]).filter((v) => String(v ?? '').trim() !== '');
+      // Dates and periods such as 2025-03 or 2025003 are offered as months: "Mar 2025".
+      const granularity = merged.derivedGranularity || (raw.length && raw.every((v) => yearMonthOf(v)) ? 'year_month' : null);
+      const opts = Array.from(new Set(raw.map((v) => extractGranularVal(v, granularity)).filter((v) => v !== ''))).sort();
       return {
         ...merged,
         id: merged.filter_id,
         label: merged.displayLabel,
         field,
         options: opts,
-        grain: yearMonths ? 'year_month' : merged.derivedGranularity || (/^\d{1,3}$/.test(opts[0] || '') || timeGrain(field, opts[0]) === 'year' ? timeGrain(field, opts[0]) : null),
+        grain: granularity || (/^\d{1,3}$/.test(opts[0] || '') || timeGrain(field, opts[0]) === 'year' ? timeGrain(field, opts[0]) : null),
       };
     });
     // Year and month lead the filter bar, because they drive the CY vs PY comparison.
     const order = (f) => (f.grain === 'year' ? 0 : /month/.test(f.grain || '') ? 1 : 2);
     return defs.sort((a, b) => order(a) - order(b));
-  }, [activeDash, localFilterOverridesByDash, allPrimaryRows, lineageMode]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [activeDash, localFilterOverridesByDash, allPrimaryRows]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // A year filter picks the current year. The year before it stays available for the comparison.
   const yearFilterIds = new Set([
@@ -248,7 +240,7 @@ const GeneratedDashboardsView = ({
     ...Object.entries(linkedSelections).filter(([f]) => timeGrain(f) === 'year').flatMap(([, v]) => v),
     ...acceptedFilterDefs.flatMap((f) => {
       const val = activeFilters[f.id];
-      if (f.grain === 'year_month' && isPicked(val)) return [val].flat().map((v) => String(v).slice(0, 4));
+      if (f.grain === 'year_month' && f.controlType !== 'date_range' && isPicked(val)) return [val].flat().map((v) => String(v).slice(0, 4));
       if (f.controlType === 'date_range' && (val?.start || val?.end)) {
         const from = Number(String(val.start || '1990').slice(0, 4));
         const to = Number(String(val.end || new Date().getFullYear() + 1).slice(0, 4));
@@ -284,8 +276,7 @@ const GeneratedDashboardsView = ({
           return inPeriod(row?.[flt.field], (d) => (!sDigits || d >= sDigits.slice(0, d.length)) && (!eDigits || d <= eDigits.slice(0, d.length)));
         }
         if (flt.grain === 'year_month') {
-          const picked = [val].flat().map((v) => String(v).replace(/\D/g, ''));
-          return inPeriod(row?.[flt.field], (d) => picked.includes(d.slice(0, 6)));
+          return inPeriod(yearMonthOf(row?.[flt.field]), (d) => [val].flat().includes(d));
         }
 
         const cellVal = extractGranularVal(row?.[flt.field], flt.derivedGranularity);
@@ -298,9 +289,9 @@ const GeneratedDashboardsView = ({
   /** Filtered rows of one model, split into current and prior year. */
   const splitForModel = (modelId) => {
     const an = getAnalysisForModel(modelId);
-    const sample = sampleRowsOf(an, lineageMode);
+    const sample = sampleRowsOf(an);
     // Picking the prior year needs one more year to compare with; it exists for the synthetic data only.
-    const base = pickedYears.length && lineageMode !== 'actual' ? [...sample, ...(an?.synthetic_baseline_rows || [])] : sample;
+    const base = pickedYears.length ? [...sample, ...(an?.synthetic_baseline_rows || [])] : sample;
     const linked = Object.fromEntries(Object.entries(linkedSelections).filter(([f]) => timeGrain(f) !== 'year'));
     const rows = filterRowsByLinkedSelections(applyAcceptedFiltersToRows(base, modelId), linked);
     const fields = resolvePeriodFields(an?.classified_model, base);
@@ -789,10 +780,10 @@ const GeneratedDashboardsView = ({
         fmt: resolveMeasureFormatSpec(secMeas, fields[secMeas], ch, currencyCode),
       };
     }
-    // SAP delivered only zeros here: say so instead of drawing an empty axis.
+    // Only zeros here: say so instead of drawing an empty axis.
     const drawn = [...(view?.current || []), ...(view?.prior || []), ...(second?.values || [])];
     if (kind !== 'table' && drawn.length && drawn.every((v) => !v)) {
-      return { ...base, kind: 'empty', message: `${measLabel} is zero in all ${lineageMode === 'actual' ? 'SAP ' : ''}records shown` };
+      return { ...base, kind: 'empty', message: `${measLabel} is zero in all records shown` };
     }
     // How a second measure is drawn: as a line, as columns beside the first, or stacked on it.
     const pair = type === 'stacked_bar_column' ? 'stack' : /combination|line|area/.test(type) || !sameUnit(fmt, second?.fmt) ? 'line' : 'side';
@@ -809,7 +800,7 @@ const GeneratedDashboardsView = ({
 
   /** Slice names by size without any filter, so filtering never repaints a slice. */
   const donutOrder = ({ mAn, dim, meas, split, aggregateBy }) => buildChartView({
-    split: splitCurrentPrior(sampleRowsOf(mAn, lineageMode), split.fields), dimension: dim, aggregate: aggregateBy(meas), limit: Infinity,
+    split: splitCurrentPrior(sampleRowsOf(mAn), split.fields), dimension: dim, aggregate: aggregateBy(meas), limit: Infinity,
   }).labels;
 
   /** Largest five slices plus the rest, with share and growth. */
@@ -1253,16 +1244,21 @@ const GeneratedDashboardsView = ({
       change,
       // A change that rounds to zero gets a level arrow, so it never contradicts "0.0%".
       arrow: hasValue && change.label ? {
-        history: monthlyHistory(split, (set) => evalKpiValue(set, k, mObj)),
+        history: monthlyGrowth(split, (set) => evalKpiValue(set, k, mObj), isPct),
         direction: Math.sign(Number.parseFloat(change.label)),
       } : null,
     };
   };
 
-  const { primaryCharts, supportingCharts, diagnostics: chartDiag } = groupAnalyticalChartsByStoryLayer(visibleCharts, {
+  const layers = groupAnalyticalChartsByStoryLayer(visibleCharts, {
     getChartType: (cw) => localChartOverrides[cw.widget_id]?.chart_type ?? cw.chart?.chart_type ?? '',
     getStoryLayer: (cw) => localChartOverrides[cw.widget_id]?.story_layer ?? cw.chart?.story_layer ?? null,
   });
+  const allCharts = [...layers.primaryCharts, ...layers.supportingCharts];
+  const oneRow = scale.oneRow && allCharts.length === 3;
+  const primaryCharts = oneRow ? [] : layers.primaryCharts;
+  const supportingCharts = oneRow ? allCharts : layers.supportingCharts;
+  const chartDiag = layers.diagnostics;
 
   /** What each filter chip shows when nothing is picked, as in "Year: 2026 vs 2025". */
   const filterDefaultText = (flt) => {
@@ -1275,7 +1271,7 @@ const GeneratedDashboardsView = ({
   const filterOptionText = (flt, value) => (flt.grain === 'year_month' ? `${MONTHS[monthOf(value) - 1]} ${String(value).slice(0, 4)}` : flt.grain === 'month' && monthOf(value) ? MONTHS[monthOf(value) - 1] : String(value));
   const filterText = (flt) => {
     const val = activeFilters[flt.id];
-    if (flt.controlType === 'date_range') return val?.start || val?.end ? `${val.start || '…'} to ${val.end || '…'}` : 'All';
+    if (flt.controlType === 'date_range' && (val?.start || val?.end)) return val?.start || val?.end ? `${val.start || '…'} to ${val.end || '…'}` : 'All';
     if (flt.grain === 'year' || !isPicked(val)) return filterDefaultText(flt);
     const list = [val].flat().map((v) => filterOptionText(flt, v));
     return list.length > 2 ? `${list.length} selected` : list.join(', ');
@@ -1354,7 +1350,7 @@ const GeneratedDashboardsView = ({
         subtitle: primaryAnalysis?.dashboard_profile?.subtitle || '',
         insight: insightText ? `${insightText}.` : '',
         primary_count: primaryCharts.length,
-        data_label: lineageMode === 'actual' ? 'Actual SAP records' : 'Synthetic sample data, not actual business figures',
+        data_label: 'Synthetic sample data, not actual business figures',
       };
       const res = await axios.post(`${apiBase}/api/v2/dashboard-view.pptx`, payload, { responseType: 'blob' });
       const url = URL.createObjectURL(res.data);
@@ -1380,16 +1376,6 @@ const GeneratedDashboardsView = ({
           subtitle={primaryAnalysis?.dashboard_profile?.subtitle || ''}
           currency={currency}
           modelId={activeModelLabels.join(' + ')}
-          dataToggle={(
-            <div className="sac-data-toggle" role="group" aria-label="Data source mode">
-              <button type="button" aria-pressed={lineageMode === 'exploratory'} onClick={() => setLineageMode('exploratory')} title="Generated sample records, not business figures">
-                Synthetic
-              </button>
-              <button type="button" aria-pressed={lineageMode === 'actual'} onClick={() => setLineageMode('actual')} title="Records read from SAP, at most 20">
-                Actual SAP
-              </button>
-            </div>
-          )}
           isEditMode={isEditMode}
           onToggleEditMode={handleToggleEditMode}
           onBackToWorkflow={onBackToCompose}
@@ -1540,6 +1526,7 @@ const GeneratedDashboardsView = ({
                         comparison={priorText}
                         delta={change.label}
                         growthArrow={arrow}
+                        tooltip={change.status === 'unfavorable' && change.pct > 0 ? `${k.kpi_name} went up by ${change.label.replace('+', '')}. Red, because a lower value is better here.` : ''}
                         tone={change.status === 'favorable' ? 'positive' : change.status === 'unfavorable' ? 'negative' : 'neutral'}
                         unavailable={displayVal === null}
                         unavailableHint={unavailableHint}
@@ -1651,7 +1638,7 @@ const GeneratedDashboardsView = ({
                 <div className="sac-insight-banner">
                   <span className="sac-insight-label">Key insight</span>
                   <span>{insightText}.</span>
-                  <span className="sac-updated">{currency && <span className="sac-updated-currency">All values in {currency} · </span>}Updated {generatedAt.toLocaleString('en-GB', { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' })}</span>
+                  <span className="sac-updated">{currency && <span className="sac-updated-currency">All values in {currency} · </span>}Sample data · Updated {generatedAt.toLocaleString('en-GB', { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' })}</span>
                 </div>
               )}
             </div>

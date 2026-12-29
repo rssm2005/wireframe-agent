@@ -63,8 +63,8 @@ assert.equal(zeroBase.calculationStatus, 'zero_baseline');
 
 // 6. Toggle & simplified dashboard UI wiring checks (footer & orange badges removed)
 const gdv = fs.readFileSync(path.resolve(__dirname, '../src/components/cds/GeneratedDashboardsView.jsx'), 'utf8');
-assert.ok(gdv.includes("useState('exploratory')"));
-assert.ok(gdv.includes("setLineageMode('actual')") && gdv.includes("setLineageMode('exploratory')"));
+assert.equal(gdv.includes('setLineageMode'), false, 'The Synthetic / Actual switch was removed from the dashboard');
+assert.ok(gdv.includes('Sample data'), 'Generated figures stay labelled as sample data');
 assert.equal(gdv.includes('<DashboardFooter'), false, 'DashboardFooter must not be rendered in simplified UI');
 assert.equal(gdv.includes('badgeFor'), false, 'Orange guide badges must be removed');
 

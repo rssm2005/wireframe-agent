@@ -125,6 +125,9 @@ const line = (name, data, color, extra = {}) => ({
   itemStyle: { color, borderColor: '#FFFFFF', borderWidth: 1.5 }, ...extra,
 });
 
+/** Twelve months in a third-width card need thinner columns to stay apart. */
+const slimColumns = (view, wide) => (!wide && view.labels.length > 8 && view.labels.length <= 13 ? { barWidth: 15 } : {});
+
 const topLabel = (fmt) => ({
   show: true, position: 'top', distance: 4, fontSize: FS, fontWeight: 600, fontFamily: FONT, color: INK,
   formatter: (p) => num(p.value, fmt),
@@ -133,17 +136,18 @@ const topLabel = (fmt) => ({
 const plotGrid = { left: 4, right: 10, top: 20, bottom: 2, containLabel: true };
 
 /** Months or quarters on the x axis. style: 'column_line' (CY columns, PY line) | 'line' | 'column'. */
-export function buildTrendComparison(view, { cyLabel, pyLabel, fmt, currency, style = 'column_line', color = CY_COLOR, area = false }) {
+export function buildTrendComparison(view, { cyLabel, pyLabel, fmt, currency, style = 'column_line', color = CY_COLOR, area = false, wide = true }) {
+  const slim = slimColumns(view, wide);
   const few = view.labels.length <= 5 && style !== 'line';
   const current = style === 'line'
     ? line(cyLabel, view.current, color, { lineStyle: { width: 2.8, color } })
-    : bar(cyLabel, view.current, color, few ? { label: topLabel(fmt) } : {});
+    : bar(cyLabel, view.current, color, { ...slim, ...(few ? { label: topLabel(fmt) } : {}) });
   if (area) current.areaStyle = { color, opacity: 0.12 };
   const series = [current];
   if (view.hasPrior) {
     if (style === 'column') {
       // Twelve months side by side need half the width per year.
-      const half = view.labels.length > 6 ? { barWidth: COLUMN / 2 } : {};
+      const half = view.labels.length > 6 ? { barWidth: wide ? COLUMN / 2 : 9 } : {};
       Object.assign(current, half);
       series.unshift(bar(pyLabel, view.prior, PY_COLOR, half));
     }
@@ -166,7 +170,7 @@ export function buildMeasureCombo(view, { name, secondName, second, fmt, secondF
   const sameScale = sameUnit(fmt, secondFmt);
   const columns = sameScale && pair !== 'line';
   const stack = columns && pair === 'stack' ? { stack: 'total' } : {};
-  const half = columns && pair === 'side' && view.labels.length > 6 ? { barWidth: COLUMN / 2 } : {};
+  const half = columns && pair === 'side' && view.labels.length > 6 ? { barWidth: wide ? COLUMN / 2 : 9 } : slimColumns(view, wide);
   const names = view.grain ? timeAxis(view.labels) : categoryAxis(view.labels, { formatter: (v) => wrapLabel(v, columnChars(view.labels.length, wide)), lineHeight: 14 });
   return {
     tooltip: tooltip(view, { [name]: fmt, [secondName]: secondFmt }, currency),

@@ -4,7 +4,6 @@ import { ArrowLeft, Download, LayoutTemplate, Settings2, ChevronDown } from 'luc
 const DashboardHeader = ({
   pageTitle = '',
   subtitle = '',
-  dataToggle = null,
   currency = '',
   modelId = '',
   isEditMode = false,
@@ -33,7 +32,6 @@ const DashboardHeader = ({
 
       <div className="sac-header-right">
         <span className="sac-header-source">{currency && `All values in ${currency}`}</span>
-        {dataToggle}
         <div className="sac-header-actions">
           {onToggleEditMode && (
             <div className={`sac-mode-switch-wrap ${isEditMode ? 'is-edit' : ''}`}>

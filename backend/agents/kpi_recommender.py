@@ -292,6 +292,8 @@ def _validate_kpi_candidate(
     unsupported formulas referencing nonexistent columns.
     """
     kpi_name = str(raw.get("kpi_name") or raw.get("name") or "").strip()
+    # "QuantityRelevant" and similar field names leave a word that means nothing to the reader.
+    kpi_name = re.sub(r"(?<=\w)\s+relevant$", "", kpi_name, flags=re.IGNORECASE)
     if not kpi_name:
         return None, f"Candidate #{idx + 1}: missing kpi_name."
 

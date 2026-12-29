@@ -22,9 +22,20 @@ export function timeGrain(fieldName, sampleValue) {
   return null;
 }
 
+/** 'YYYYMM' of a date, year-month or fiscal period (20250315, 2025-03, 2025003, 03.2025), else null. */
+export function yearMonthOf(raw) {
+  const s = text(raw);
+  const m = /^((?:19|20)\d{2})[-/.]?0?(0[1-9]|1[0-2])(?:[-/.]?\d{2}(?:\D.*)?)?$/.exec(s);
+  if (m) return `${m[1]}${m[2]}`;
+  const r = /^0?(0[1-9]|1[0-2])[-/.]((?:19|20)\d{2})$/.exec(s);
+  return r ? `${r[2]}${r[1]}` : null;
+}
+
 /** Month number (1-12) of an SAP date, year-month or month value. */
 export function monthOf(raw) {
   const s = text(raw);
+  const ym = yearMonthOf(s);
+  if (ym) return Number(ym.slice(4));
   const m = /^\d{4}-?(\d{2})/.exec(s) || /^0{0,2}(\d{1,2})$/.exec(s);
   const n = m ? Number(m[1]) : NaN;
   return n >= 1 && n <= 12 ? n : null;
@@ -209,12 +220,19 @@ export function buildChartView({ split, dimension, aggregate, limit = 8, rank = 
   };
 }
 
-/** Monthly values of one measure in the current year, for the arrow inside a KPI card. */
-export function monthlyHistory(split, evalFn) {
+/**
+ * How far each month is above or below the same month of the prior year, for the arrow in a KPI card.
+ * Plain monthly values would give every KPI the same seasonal shape.
+ */
+export function monthlyGrowth(split, evalFn, asDifference = false) {
   const field = split.fields?.monthField;
   if (!field) return [];
-  const byMonth = bucketRows(split.current, (r) => monthOf(r?.[field]));
-  return [...byMonth.keys()].sort((a, b) => a - b).map((m) => evalFn(byMonth.get(m)));
+  const [cur, pri] = [split.current, split.prior].map((rows) => bucketRows(rows, (r) => monthOf(r?.[field])));
+  return [...cur.keys()].filter((m) => pri.has(m)).sort((a, b) => a - b).map((m) => {
+    const [now, before] = [evalFn(cur.get(m)), evalFn(pri.get(m))];
+    if (now === null || before === null) return null;
+    return asDifference ? now - before : before ? (now - before) / Math.abs(before) : null;
+  });
 }
 
 /** Labels of the months that have current year data, e.g. "Jan - Nov". */

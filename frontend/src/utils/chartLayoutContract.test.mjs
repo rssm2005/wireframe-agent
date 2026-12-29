@@ -4,7 +4,7 @@ import { buildRankedComparison, stableColors } from '../components/sac/compariso
 import { scaleFor, scaleOption } from './chartScale.js';
 import { growthArrowGeometry } from './growthLine.js';
 import { resolveChartSeriesAggregation } from './kpiEvaluation.js';
-import { inPeriod, splitCurrentPrior } from './dashboardViewModel.js';
+import { inPeriod, monthlyGrowth, yearMonthOf, splitCurrentPrior } from './dashboardViewModel.js';
 import { groupAnalyticalChartsByStoryLayer, supportingColumns } from './chartLayoutContract.js';
 
 test('Explicit story_layer grouping handles unexpected Gemini order accurately', () => {
@@ -106,4 +106,15 @@ test('A days measure is averaged when the CDS view declares AVG, and refused oth
   const dso = { semantic_type: 'duration', additivity: 'non_additive', aggregation: 'AVG' };
   assert.equal(resolveChartSeriesAggregation('DaysSalesOutstanding', { ...dso, annotations: { 'Aggregation.default': '#AVG' } }).mode, 'AVG');
   assert.equal(resolveChartSeriesAggregation('DaysSalesOutstanding', dso).mode, 'UNVERIFIED');
+});
+
+test('Dates and fiscal periods are read as months', () => {
+  const got = ['20250315', '2025-03', '202503', '2025003', '03.2025', '003.2025', '2025-03-15', '1010', '2025', '202513'].map(yearMonthOf);
+  assert.deepEqual(got, [...Array(7).fill('202503'), null, null, null]);
+});
+
+test('The KPI arrow is shaped by monthly growth, not by the season', () => {
+  const row = (d, v) => ({ Date: d, v });
+  const split = { fields: { monthField: 'Date' }, prior: [row('20240110', 10), row('20240210', 100)], current: [row('20250110', 12), row('20250210', 90)] };
+  assert.deepEqual(monthlyGrowth(split, (set) => set.reduce((a, r) => a + r.v, 0)), [0.2, -0.1]);
 });

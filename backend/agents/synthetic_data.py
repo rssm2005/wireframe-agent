@@ -246,6 +246,9 @@ class SyntheticBusinessDataGenerator:
                 for pos, i in enumerate(order)
             }
 
+        # Unit costs move on their own from month to month, so cost and margin do not copy the sales curve.
+        cost_drift = {m: rng.uniform(0.95, 1.08) for m in months}
+
         rows: List[Tuple[date, Dict[str, Any]]] = []
         for i in range(pair_count):
             t_idx = order[i] if i < len(order) else rng.choices(order, weights)[0]
@@ -257,7 +260,7 @@ class SyntheticBusinessDataGenerator:
                 growth = 1.0 + base_growth + template_shift[t_idx] + month_shift[month]
             else:
                 growth = 1.0 + base_growth + template_shift[t_idx] + month_shift[month] + rng.uniform(-0.03, 0.03)
-            cy_vals, py_vals = values.pair(templates[t_idx], season[month] * rng.uniform(0.75, 1.3), max(0.5, min(1.6, growth)))
+            cy_vals, py_vals = values.pair(templates[t_idx], season[month] * rng.uniform(0.75, 1.3), max(0.5, min(1.6, growth)), cost_drift[month])
             for period, year, vals in (("CY", cy, cy_vals), ("PY", cy - 1, py_vals)):
                 if len(rows) >= count:
                     break
@@ -536,14 +539,14 @@ class _MeasureModel:
         v = abs(to_number(template.get(self.main)) or 0.0) if self.main else 0.0
         return v or self.main_typical
 
-    def pair(self, template: Dict[str, Any], noise: float, growth: float) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    def pair(self, template: Dict[str, Any], noise: float, growth: float, cost_drift: float = 1.015) -> Tuple[Dict[str, Any], Dict[str, Any]]:
         start = {n: self._start(n, template) for n in self.names}
         # Pull outliers towards the typical value so one record cannot dominate a chart.
         factor = noise * (self.main_typical / self._main_value(template)) ** 0.55
         cost_shift = self.rng.uniform(0.95, 1.05)
         volume_share = self.rng.uniform(0.45, 0.8)
         cy = self._scale(start, factor, cost_shift)
-        py = self._scale(start, factor / growth, cost_shift * self.rng.uniform(0.98, 1.05), growth ** (1 - volume_share))
+        py = self._scale(start, factor / growth, cost_shift * cost_drift * self.rng.uniform(0.98, 1.02), growth ** (1 - volume_share))
         return cy, py
 
     def _scale(self, start: Dict[str, float], factor: float, cost_shift: float, price_drop: float = 1.0) -> Dict[str, Any]:
