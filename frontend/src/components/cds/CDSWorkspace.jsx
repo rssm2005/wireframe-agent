@@ -535,10 +535,10 @@ const CDSWorkspace = ({ apiBase = '', onDashboardActiveChange }) => {
               label: c.title,
             })),
           ];
-          const shortName = an.package?.metadata?.display_name?.split('(')[0]?.trim() || mid;
+          const topic = an.dashboard_profile?.title || 'Business Performance';
           return {
             dashboard_id: `dash_${mid.toLowerCase()}`,
-            name: `${shortName} Dashboard`,
+            name: /dashboard|overview|cockpit/i.test(topic) ? topic : `${topic} Dashboard`,
             layout_mode: 'per_model',
             widgets,
             accepted_filters: acceptedFilters,
@@ -579,10 +579,10 @@ const CDSWorkspace = ({ apiBase = '', onDashboardActiveChange }) => {
               label: c.title,
             })),
           ];
-          const shortName = an.package?.metadata?.display_name?.split('(')[0]?.trim() || mid;
+          const topic = an.dashboard_profile?.title || 'Business Performance';
           return {
             dashboard_id: `dash_${mid.toLowerCase()}`,
-            name: `${shortName} Dashboard`,
+            name: /dashboard|overview|cockpit/i.test(topic) ? topic : `${topic} Dashboard`,
             layout_mode: 'per_model',
             widgets,
             accepted_filters: acceptedFilters,

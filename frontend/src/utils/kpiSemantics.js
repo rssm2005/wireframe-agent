@@ -66,7 +66,7 @@ export function formatVariance(varianceValue, varianceUnit = '%', decimals = 1) 
  * Accepts either a key from KPI_SEMANTIC_DEFINITIONS or a custom definition object:
  * `{ direction: 'higher_is_better' | 'lower_is_better' | 'neutral', varianceUnit: '%' | 'pp' | 'days', decimals?: number }`
  */
-export function getKPIStatus(kpiDefinition, currentValue, comparisonValue) {
+export function getKPIStatus(kpiDefinition, currentValue, comparisonValue, { flatThreshold = 1e-9 } = {}) {
   const def = typeof kpiDefinition === 'string'
     ? (KPI_SEMANTIC_DEFINITIONS[kpiDefinition] || { direction: 'neutral', varianceUnit: '%', decimals: 1 })
     : (kpiDefinition || { direction: 'neutral', varianceUnit: '%', decimals: 1 });
@@ -109,8 +109,7 @@ export function getKPIStatus(kpiDefinition, currentValue, comparisonValue) {
     varianceValue = ((curr - comp) / Math.abs(comp)) * 100;
   }
 
-  // Universal purely numerical comparison rule
-  if (curr === comp) {
+  if (Math.abs(curr - comp) < flatThreshold) {
     return {
       trendDirection: 'flat',
       performanceStatus: 'neutral',
@@ -122,7 +121,11 @@ export function getKPIStatus(kpiDefinition, currentValue, comparisonValue) {
   }
 
   const trendDirection = curr > comp ? 'increasing' : 'decreasing';
-  const performanceStatus = curr > comp ? 'favourable' : 'unfavourable';
+  // The arrow shows the movement; the colour shows whether that movement is good for the business.
+  const direction = def.direction || 'neutral';
+  const performanceStatus = direction === 'neutral'
+    ? 'neutral'
+    : (curr > comp) === (direction === 'higher_is_better') ? 'favourable' : 'unfavourable';
 
   return {
     trendDirection,

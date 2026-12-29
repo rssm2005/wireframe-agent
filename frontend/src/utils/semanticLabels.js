@@ -18,6 +18,12 @@ const _MONTH_SHORT = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'S
 const _KNOWN_TECH_LABELS = {
   soldtoparty: 'Customer',
   billedquantity: 'Sales Volume',
+  costamount: 'Cost of Goods Sold',
+  returnsamount: 'Returns Value',
+  returnamount: 'Returns Value',
+  salesorganization: 'Sales Region',
+  materialgroup: 'Product Line',
+  distributionchannel: 'Sales Channel',
   netamount: 'Net Sales Revenue',
   grossamount: 'Gross Sales Value',
   billingdocumentdate: 'Billing Date',
@@ -36,6 +42,7 @@ function isRawTechnicalString(s) {
   if (!t) return true;
   if (/^[ZIC]_[A-Z0-9_]+$/i.test(t)) return true;
   if (/^[A-Z0-9_]{4,}$/.test(t) && t.includes('_')) return true;
+  if (!/\s/.test(t) && /[a-z][A-Z]/.test(t)) return true; // NetAmountInEUR
   return false;
 }
 
@@ -54,6 +61,19 @@ export function safeHumanizeTechnicalName(raw = '') {
   const compactKey = clean.toLowerCase().replace(/\s+/g, '');
   if (_KNOWN_TECH_LABELS[compactKey]) return _KNOWN_TECH_LABELS[compactKey];
   return clean;
+}
+
+/**
+ * Label for customer-facing text (legends, tooltips, chips, insight): the display label without
+ * currency, "Name"/"Description" endings and hierarchy levels.
+ */
+export function businessLabel(technicalName, fieldMeta = null) {
+  const clean = resolveFieldDisplayLabel(technicalName, fieldMeta)
+    .replace(/\s+(in\s+)?\(?(EUR|USD|GBP|INR|JPY|CHF|CAD|AUD)\)?$/i, '')
+    .replace(/\s+(Name|Description|Text|Desc)$/i, '')
+    .replace(/\s*\bHierarchy\b\s*(Level\s*)?L?\s*\d*$/i, ' Category')
+    .trim();
+  return _KNOWN_TECH_LABELS[clean.toLowerCase().replace(/\s+/g, '')] || clean;
 }
 
 /**

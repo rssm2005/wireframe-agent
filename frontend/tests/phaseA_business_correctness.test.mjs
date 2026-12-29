@@ -7,6 +7,7 @@ import {
   formatAxisOrTooltipValue,
   buildComboOption,
 } from '../src/components/sac/sacChartOptions.js';
+import { buildMeasureCombo } from '../src/components/sac/comparisonChartOptions.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -19,10 +20,17 @@ assert.equal(
   false,
   'resolveNonZeroMeasure must be completely removed from GeneratedDashboardsView.jsx',
 );
-assert.ok(
-  gdvSource.includes('barFormat: primaryFmt') && gdvSource.includes('lineFormat: secondaryFmt'),
-  'GeneratedDashboardsView.jsx must pass independent barFormat and lineFormat to buildComboOption',
+// The dashboard's combo chart must format each measure on its own axis.
+const money = { kind: 'currency', currency: 'EUR', unit: '' };
+const percent = { kind: 'percent', currency: 'EUR', unit: '%' };
+const measureCombo = (secondFmt) => buildMeasureCombo(
+  { labels: ['Jan'], current: [1200000], growth: [{}], grain: 'month' },
+  { name: 'Net Sales', secondName: 'Second', second: [24.3], fmt: money, secondFmt },
 );
+const mixedAxes = measureCombo(percent).yAxis;
+assert.equal(mixedAxes[0].axisLabel.formatter(1200000), '1.20 M');
+assert.equal(mixedAxes[1].axisLabel.formatter(24.3), '24%');
+assert.equal(Array.isArray(measureCombo(money).yAxis), false, 'Two measures of one unit share one axis');
 
 // 2. Verify independent measure format resolution (currency, percent, duration, quantity, number)
 const eurSpec = resolveMeasureFormatSpec('NetAmountInEUR', { semantic_type: 'currency', currency_field: 'Currency' }, {}, 'EUR');

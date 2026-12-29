@@ -21,7 +21,7 @@ function assertInsideViewBox(geom) {
 }
 
 test('A. Positive growth with downward-sloping final historical segment -> green, upward arrow', () => {
-  const cmp = evaluateComparison('Open Accounts Receivable', 147.5, 129.0);
+  const cmp = evaluateComparison('Net Sales', 147.5, 129.0);
   const geom = computeSparklineGeometry([100.0, 150.0, 120.0], 'favourable', cmp.directionalIndicator, cmp.color);
   assert.equal(cmp.label, '+14.3%');
   assert.equal(cmp.color, '#16865B');
@@ -33,7 +33,7 @@ test('A. Positive growth with downward-sloping final historical segment -> green
 });
 
 test('B. Negative growth with upward-sloping final historical segment -> red, downward arrow', () => {
-  const cmp = evaluateComparison('Overdue Receivables Amount', 688.8, 707.7);
+  const cmp = evaluateComparison('Gross Profit', 688.8, 707.7);
   const geom = computeSparklineGeometry([150.0, 100.0, 130.0], 'unfavourable', cmp.directionalIndicator, cmp.color);
   assert.equal(cmp.label, '-2.7%');
   assert.equal(cmp.color, '#D14352');
@@ -98,12 +98,12 @@ test('H. Missing historical observations -> null sparkline (no fabricated points
 });
 
 test('I. Very large and very small values compute exact percentage and colors', () => {
-  const lg = evaluateComparison('Large', 1_000_000_000.0, 800_000_000.0);
+  const lg = evaluateComparison('Large Revenue', 1_000_000_000.0, 800_000_000.0);
   assert.equal(lg.label, '+25.0%');
   assert.equal(lg.color, '#16865B');
   assert.equal(lg.directionalIndicator, 'up');
 
-  const sm = evaluateComparison('Small', 0.004, 0.005);
+  const sm = evaluateComparison('Small Revenue', 0.004, 0.005);
   assert.equal(sm.label, '-20.0%');
   assert.equal(sm.color, '#D14352');
   assert.equal(sm.directionalIndicator, 'down');
@@ -117,7 +117,7 @@ test('J. Shared resolveKpiComparisonAndHistory supports 4-tier time dims consist
   ];
   const res = resolveKpiComparisonAndHistory({
     rows,
-    kpiName: 'Open Accounts Receivable',
+    kpiName: 'Net Sales',
     evalFn: (rSet) => rSet.reduce((acc, r) => acc + r.Amount, 0),
     fmtFn: (v) => v.toFixed(1),
     sem: { d: { dateDim: { technical_name: 'PostingDate' } } },

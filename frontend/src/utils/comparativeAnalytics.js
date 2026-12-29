@@ -84,7 +84,8 @@ export function evaluateComparison(
   let status = 'neutral';
   let color = CMP_COLORS.neutral;
 
-  if (actual > baseline) {
+  // A change that rounds to 0.0 is shown as flat, not as a coloured zero.
+  if (delta > 0) {
     numericalDirection = 'increase';
     directionalIndicator = 'up';
     if (resolvedDir === 'lower_is_better') {
@@ -97,7 +98,7 @@ export function evaluateComparison(
       status = 'neutral';
       color = CMP_COLORS.neutral;
     }
-  } else if (actual < baseline) {
+  } else if (delta < 0) {
     numericalDirection = 'decrease';
     directionalIndicator = 'down';
     if (resolvedDir === 'lower_is_better') {

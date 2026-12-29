@@ -3,6 +3,9 @@ import { ArrowLeft, Download, LayoutTemplate, Settings2, ChevronDown } from 'luc
 
 const DashboardHeader = ({
   pageTitle = '',
+  subtitle = '',
+  dataToggle = null,
+  updatedText = '',
   currency = '',
   modelId = '',
   isEditMode = false,
@@ -26,13 +29,16 @@ const DashboardHeader = ({
             <span className="sac-brand-mark">SAP Analytics Cloud</span>
           </span>
         </span>
-        <h1 className="sac-header-title" title={[modelId, pageTitle].filter(Boolean).join(' / ')}>
-          {modelId && <span className="sac-header-story">{modelId} / </span>}{pageTitle}
-        </h1>
+        <span className="sac-brand-divider" />
+        <div className="sac-header-titles" title={modelId ? `Source: ${modelId}` : undefined}>
+          <h1 className="sac-header-title">{pageTitle}</h1>
+          {subtitle && <p className="sac-header-subtitle">{subtitle}</p>}
+        </div>
       </div>
 
       <div className="sac-header-right">
-        <span className="sac-header-source">{['Wireframe', 'S/4HANA CDS', currency].filter(Boolean).join('  |  ')}</span>
+        <span className="sac-header-source">{[currency && `All values in ${currency}`, updatedText].filter(Boolean).join('  ·  ')}</span>
+        {dataToggle}
         <div className="sac-header-actions">
           {onToggleEditMode && (
             <div className={`sac-mode-switch-wrap ${isEditMode ? 'is-edit' : ''}`}>

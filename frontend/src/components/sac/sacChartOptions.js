@@ -220,7 +220,7 @@ export const resolveMeasureFormatSpec = (fieldName, fieldMeta = {}, chart = {}, 
       ''
   ).trim();
   const currencyRef = String(fieldMeta?.currency || '').trim();
-  const resolvedCurrency = currencyRef || defaultCurrency || 'USD';
+  const resolvedCurrency = currencyRef || defaultCurrency || '';
   const name = String(fieldName || '');
   const formatHint = String(chart?.format_hint || '').toLowerCase();
 
@@ -278,7 +278,7 @@ export const formatAxisOrTooltipValue = (
     return compact ? `${num.toFixed(0)} d` : `${num.toFixed(1)} ${spec.unit || 'days'}`;
   }
   if (kind === 'currency') {
-    return fmtCompactCurrency(num, spec.currency || 'USD', includeSymbol);
+    return fmtCompactCurrency(num, spec.currency || '', includeSymbol);
   }
   if (kind === 'quantity') {
     const abs = Math.abs(num);

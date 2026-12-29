@@ -270,7 +270,9 @@ export function groupRowsBy(rows, field) {
 export function detectCurrency(rows, sem) {
   const f = sem.d.currencyDim?.technical_name || sem.m.netRevenue?.currency_field;
   if (f && rows && rows.length > 0 && rows[0][f]) return String(rows[0][f]);
-  return 'USD';
+  // Nothing in the records: use the measure's own unit, else show no currency rather than guess one.
+  const unit = String(sem.m.netRevenue?.unit || '').trim().toUpperCase();
+  return /^[A-Z]{3}$/.test(unit) ? unit : '';
 }
 
 export function detectUnit(rows, sem) {
@@ -282,7 +284,7 @@ export function detectUnit(rows, sem) {
 export function fmtCompactCurrency(val, currency = 'USD', includeSymbol = false) {
   const num = Number(val) || 0;
   const abs = Math.abs(num);
-  const sym = includeSymbol ? (currency === 'EUR' ? '€' : currency === 'GBP' ? '£' : '$') : '';
+  const sym = includeSymbol ? ({ EUR: '€', GBP: '£', USD: '$', INR: '₹' }[currency] || '') : '';
   const sign = num < 0 ? '-' : '';
   if (abs >= 1_000_000) return `${sign}${sym}${(abs / 1_000_000).toFixed(2)} M`;
   if (abs >= 1_000) return `${sign}${sym}${(abs / 1_000).toFixed(1)} K`;

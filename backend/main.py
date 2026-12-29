@@ -27,13 +27,15 @@ from utils.models import (
 from adapters import CDSConsumptionViewAdapter, CDSMetadataExtractionService
 from agents.profiler import profile_fields
 from agents.classifier import classify_model
-from agents.kpi_recommender import recommend_kpis, KpiRecommendation
+from agents.kpi_recommender import KpiRecommendation, prune_kpis_for_display, recommend_kpis
 from agents.cds_metadata_context import build_coarse_field_stats, build_sanitized_cds_context
 from clients.llm_client import (
     LLM_REQUEST_DEADLINE_SECONDS,
     get_llm_concurrency_stats,
     log_effective_llm_chain,
+    protect_record_values,
 )
+from agents.business_naming import business_model_name
 from agents.filter_recommender import recommend_input_filters
 from agents.wireframe_builder import build_demo_wireframe
 from agents.cds_data_service import (
@@ -42,7 +44,7 @@ from agents.cds_data_service import (
     LlmDataSharingPolicy,
     DataLineageSummary,
 )
-from agents.synthetic_data import build_synthetic_llm_sample, to_number
+from agents.synthetic_data import to_number
 from agents.cds_understanding import CDSDataUnderstandingEngine
 from agents.kpi_scoring import (
     KPIRecommendationScorer,
@@ -287,7 +289,7 @@ async def cds_analyze_single_model(req: CDSAnalyzeModelRequest):
         model_parameters=pkg.metadata.model_annotations.get("parameters"),
         coarse_stats=coarse_stats,
     )
-    synthetic_sample = None
+    protect_record_values(actual_rows, json.dumps(shared_cds_context, default=str))
 
     columns = [
         {
@@ -323,8 +325,7 @@ async def cds_analyze_single_model(req: CDSAnalyzeModelRequest):
     def _timed_kpis():
         t0 = time.perf_counter()
         res = recommend_kpis(
-            classified, 1, 6, shared_cds_context, kpi_deadline,
-            synthetic_sample=None, ensure_minimum=False,
+            classified, 3, 6, shared_cds_context, kpi_deadline, llm_decides_count=True,
         )
         return res, round((time.perf_counter() - t0) * 1000, 1)
 
@@ -333,7 +334,7 @@ async def cds_analyze_single_model(req: CDSAnalyzeModelRequest):
         res = chart_service.recommend(
             classified, understanding, max_charts=5,
             prepared_context=shared_cds_context, deadline_monotonic=chart_deadline,
-            synthetic_sample=None,
+            min_charts=3,
         )
         return res, round((time.perf_counter() - t0) * 1000, 1)
 
@@ -342,7 +343,7 @@ async def cds_analyze_single_model(req: CDSAnalyzeModelRequest):
         res = recommend_input_filters(
             classified, understanding, 6,
             prepared_context=shared_cds_context, deadline_monotonic=filter_deadline,
-            synthetic_sample=None, ensure_minimum=0,
+            min_filters=2,
         )
         return res, round((time.perf_counter() - t0) * 1000, 1)
 
@@ -374,6 +375,8 @@ async def cds_analyze_single_model(req: CDSAnalyzeModelRequest):
     else:
         kpi_resp, kpi_recommendation_ms = kpi_outcome
 
+    kpi_resp.kpis = prune_kpis_for_display(kpi_resp.kpis, actual_rows, kpi_resp.validation.rejected_reasons)
+
     # Keep the recommended order (headline figure first); the score is shown, not used to reorder.
     kpi_order = {k.kpi_id: i for i, k in enumerate(kpi_resp.kpis)}
     scored_kpis = sorted(
@@ -387,6 +390,7 @@ async def cds_analyze_single_model(req: CDSAnalyzeModelRequest):
         chart_recommendation_ms = 0.0
     else:
         recommended_charts, chart_recommendation_ms = chart_outcome
+    chart_profile = chart_service.last_dashboard_profile or {}
     # Automatic top_up_from_metadata() intentionally removed per architecture decision:
     # accept only validated LLM recommendations (<=5) with zero filler charts.
 
@@ -479,6 +483,12 @@ async def cds_analyze_single_model(req: CDSAnalyzeModelRequest):
         "scored_kpis": [s.model_dump() for s in scored_kpis],
         "recommended_charts": [c.model_dump() for c in recommended_charts],
         "recommended_filters": recommended_filters,
+        "dashboard_profile": {
+            "title": chart_profile.get("title") or business_model_name(classified.display_name or classified.description),
+            "subtitle": chart_profile.get("subtitle"),
+            "chart_count_rationale": chart_profile.get("count_rationale"),
+            "kpi_count_rationale": getattr(kpi_resp, "count_rationale", None),
+        },
         "filter_validation": filter_validation,
         "filter_generation_source": filter_generation_source,
         "filter_status": filter_status,

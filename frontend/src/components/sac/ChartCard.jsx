@@ -9,6 +9,8 @@ const ChartCard = ({
   sacType = 'bar_column',
   option = null,
   height = 230,
+  fill = false,
+  legend = null,
   unavailable = false,
   unavailableMessage = '',
   empty = false,
@@ -16,7 +18,6 @@ const ChartCard = ({
   footerNote = '',
   headerExtra = null,
   unitNote = '',
-  badge = null,
   isEditMode = false,
   editToolbar = null,
   draggable = false,
@@ -63,11 +64,18 @@ const ChartCard = ({
       onDragEnd={isEditMode ? onDragEnd : undefined}
     >
       <div className="sac-card-header">
-        <div style={{ minWidth: 0, flex: 1 }}>
+        <div className="sac-card-titles">
           <h3 className="sac-card-title" title={title}>{title}</h3>
           {subtitle && <p className="sac-card-subtitle" title={subtitle}>{subtitle}</p>}
         </div>
         <div className="sac-card-header-right">
+          {legend?.length > 0 && (
+            <ul className="sac-card-legend" aria-label="Legend">
+              {legend.map((l) => (
+                <li key={l.name}><span className={`sac-legend-key ${l.line ? 'is-line' : ''}`} style={{ background: l.color }} />{l.name}</li>
+              ))}
+            </ul>
+          )}
           {unitNote && <span className="sac-card-unit-note">{unitNote}</span>}
           {headerExtra}
         </div>
@@ -75,7 +83,8 @@ const ChartCard = ({
 
       {isEditMode && editToolbar}
 
-      <div ref={bodyRef} className="sac-card-body" style={{ height: `${effectiveHeight}px` }}>
+      <div ref={bodyRef} className={`sac-card-body ${fill ? 'is-fill' : ''}`} style={fill ? undefined : { height: `${effectiveHeight}px` }}>
+        <div className="sac-card-plot">
         {unavailable ? (
           <div className="sac-unavailable-box">
             <Info size={16} color="#0070C0" style={{ flexShrink: 0 }} aria-hidden="true" />
@@ -100,6 +109,7 @@ const ChartCard = ({
         ) : (
           <div className="sac-empty-box">{emptyMessage}</div>
         )}
+        </div>
       </div>
 
       {footerNote && <div className="sac-card-footnote">{footerNote}</div>}

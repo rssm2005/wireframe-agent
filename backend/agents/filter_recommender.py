@@ -15,6 +15,7 @@ import re
 from typing import Any, Dict, List, Optional, Set, Tuple
 from pydantic import BaseModel, Field
 
+from agents.cds_metadata_context import bucket_cardinality
 from agents.cds_understanding import DataUnderstandingReport
 from agents.classifier import ClassifiedField, ClassifiedModel, ClassifiedRole, DimensionCategory
 from agents.kpi_recommender import LlmIsolationAudit
@@ -219,8 +220,7 @@ def _build_sanitized_dimension_context(
                 k: v for k, v in (f.annotations or {}).items()
                 if any(tok in k.lower() for tok in ("calendar", "fiscal", "address", "country", "region", "semantics", "hierarchy", "text", "label"))
             },
-            "cardinality": dp.cardinality if dp else None,
-            "uniqueness_ratio": dp.uniqueness_ratio if dp else None,
+            "cardinality_bucket": bucket_cardinality(dp.cardinality if dp else None),
             "associations": rel_map.get(f.technical_name.lower(), []),
         })
 
@@ -527,10 +527,12 @@ def recommend_input_filters(
     deadline_monotonic: Optional[float] = None,
     synthetic_sample: Optional[Dict[str, Any]] = None,
     ensure_minimum: int = 0,
+    min_filters: Optional[int] = None,
 ) -> FilterRecommendationResponse:
     """
     Analyze ALL CDS dimensions and recommend the top 5-6 prioritized, non-overlapping filters.
     Actual SAP rows never leave the backend; `synthetic_sample` holds generated records only.
+    `min_filters` lets the LLM choose the number of filters between `min_filters` and `max_filters`.
     """
     all_dims = _collect_all_dimensions(model)
     if prepared_context is not None and isinstance(prepared_context.get("dimensions"), list):
@@ -543,8 +545,9 @@ def recommend_input_filters(
             "dimensions": [
                 {
                     **d,
-                    "cardinality": prof_map[d["technical_name"].lower()].cardinality if d["technical_name"].lower() in prof_map else None,
-                    "uniqueness_ratio": prof_map[d["technical_name"].lower()].uniqueness_ratio if d["technical_name"].lower() in prof_map else None,
+                    "cardinality_bucket": bucket_cardinality(
+                        prof_map[d["technical_name"].lower()].cardinality if d["technical_name"].lower() in prof_map else None
+                    ),
                 }
                 for d in prepared_context["dimensions"]
             ],
@@ -556,8 +559,13 @@ def recommend_input_filters(
     context_json = json.dumps(context, indent=2)
     prompt = (
         "You are an expert SAP Analytics Cloud (SAC) BI Architect.\n"
-        "Analyze ALL available dimensions in the SAP CDS model metadata below and recommend ONLY the top 5 to 6 most "
-        f"business-useful, non-overlapping input filters (max {max_filters}).\n\n"
+        + (
+            "Analyze ALL available dimensions in the SAP CDS model metadata below. YOU decide how many input filters this "
+            f"dashboard needs: between {min_filters} and {max_filters}, only those a business user would really use, none overlapping.\n\n"
+            if min_filters else
+            "Analyze ALL available dimensions in the SAP CDS model metadata below and recommend ONLY the top 5 to 6 most "
+            f"business-useful, non-overlapping input filters (max {max_filters}).\n\n"
+        ) +
         "Rules:\n"
         "1. Recommend a filter ONLY if its `technicalFieldName` exists in the provided `dimensions` list "
         "(or is a Year/Month filter derived from an existing date dimension via `derivedFromDateField` and `derivedGranularity`).\n"
@@ -565,7 +573,9 @@ def recommend_input_filters(
         "avoid YearMonth when Year and Month are present, and never recommend both a code field and its text/description field.\n"
         "3. Prioritize dimensions that meaningfully segment business performance (time, organization, partner, product, geography, status).\n"
         "4. Choose `controlType` from `allowed_control_types` based on data type, semantics, and cardinality.\n"
-        "5. Return ONLY a JSON object: {\"filters\": [{\"technicalFieldName\": ..., \"displayLabel\": ..., \"description\": ..., "
+        "5. `displayLabel` is read by customers who do not know SAP: 1-3 everyday words such as 'Customer', 'Sales Region', "
+        "'Product Line'. No field names, codes or abbreviations.\n"
+        "6. Return ONLY a JSON object: {\"filters\": [{\"technicalFieldName\": ..., \"displayLabel\": ..., \"description\": ..., "
         "\"filterCategory\": ..., \"controlType\": ..., \"selectionMode\": ..., \"derivedFromDateField\": null|string, "
         "\"derivedGranularity\": null|\"year\"|\"month\", \"score\": 0-100, \"rationale\": ...}]}.\n\n"
         f"CDS Model Metadata:\n{context_json}"

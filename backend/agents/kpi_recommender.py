@@ -18,7 +18,7 @@ from pydantic import BaseModel, Field
 from rich.console import Console
 
 import config
-from agents.business_naming import build_business_kpi_title, contains_technical_token
+from agents.business_naming import build_business_kpi_title, contains_technical_token, humanize_cds_label
 from agents.calculated_measures import (
     FormulaEngine,
     derive_calculated_measures,
@@ -102,7 +102,7 @@ class LlmIsolationAudit(BaseModel):
     relationships_sent: int = 0
     prompt_sha256: str = ""
     isolation_policy: str = (
-        "Metadata plus generated synthetic records with neutral codes. Actual SAP rows are never sent."
+        "Metadata and coarse field statistics only. Neither actual nor synthetic records are sent."
     )
 
 
@@ -483,7 +483,9 @@ def _validate_kpi_candidate(
         # Value per document or per unit keeps the currency of the value.
         format_hint = _format_hint_for_measure(measure_obj)
 
-    explanation = str(raw.get("business_explanation") or measure_obj.description or f"Tracks {measure_obj.label} across business dimensions.").strip()
+    explanation = str(raw.get("business_explanation") or "").strip()
+    if not explanation or contains_technical_token(explanation, [measure_obj.technical_name]):
+        explanation = f"Shows {humanize_cds_label(measure_obj.label, measure_obj.technical_name, measure_obj.semantic_type, role='measure')} for the selected period, compared with the prior year."
     reason = str(raw.get("reason_for_selection") or measure_obj.kpi_suitability_reason or "High-value KPI-suitable measure identified from metadata.").strip()
 
     slug = re.sub(r"[^a-z0-9]+", "_", kpi_name.lower()).strip("_") or f"kpi_{idx + 1}"
@@ -759,6 +761,47 @@ def _semantic_concept_key(rec: KpiRecommendation) -> Tuple[str, str]:
     return (base, agg_u)
 
 
+def prune_kpis_for_display(
+    kpis: List[KpiRecommendation],
+    rows: List[Dict[str, Any]],
+    rejected_reasons: Optional[List[str]] = None,
+) -> List[KpiRecommendation]:
+    """
+    Drop KPIs that add nothing to a customer dashboard, always keeping at least two:
+    - one that cannot be calculated from verified metadata (it would only read "Unavailable");
+    - one with the same figure as an earlier KPI, such as Gross Sales when every record has
+      gross = net (direct measures, compared record by record).
+    Each reason goes to `rejected_reasons`, which the recommendations step shows.
+    """
+    def _blocked(k: KpiRecommendation) -> bool:
+        return bool(k.formula_resolution and k.formula_resolution.verification_status in ("unverified", "invalid"))
+
+    usable = [k for k in kpis if not _blocked(k)]
+    if len(usable) >= 2:
+        if rejected_reasons is not None:
+            rejected_reasons.extend(
+                f"KPI '{k.kpi_name}' left out: {k.formula_resolution.rejection_reason or 'its calculation could not be verified'}"
+                for k in kpis if _blocked(k)
+            )
+        kpis = usable
+    if len(rows) < 5:
+        return kpis
+    kept: List[KpiRecommendation] = []
+    seen: Dict[Tuple[Any, ...], str] = {}
+    for i, k in enumerate(kpis):
+        if not k.formula:
+            values = tuple(str(r.get(k.source_measure)) for r in rows)
+            key = (k.aggregation, values)
+            still_available = len(kept) + len(kpis) - i - 1
+            if key in seen and len(set(values)) > 1 and still_available >= 2:
+                if rejected_reasons is not None:
+                    rejected_reasons.append(f"KPI '{k.kpi_name}': same values as '{seen[key]}' in every record.")
+                continue
+            seen.setdefault(key, k.kpi_name)
+        kept.append(k)
+    return kept
+
+
 def recommend_kpis(
     classified_model: ClassifiedModel,
     target_min: int = GLOBAL_KPI_MIN,
@@ -767,6 +810,7 @@ def recommend_kpis(
     deadline_monotonic: Optional[float] = None,
     synthetic_sample: Optional[Dict[str, Any]] = None,
     ensure_minimum: bool = False,
+    llm_decides_count: bool = False,
 ) -> KpiRecommendationResponse:
     """
     Global KPI Recommendation Orchestrator:
@@ -774,6 +818,8 @@ def recommend_kpis(
     progress-tracked LLM continuation and deterministic validation.
     Reuses `prepared_context` when supplied to avoid rebuilding metadata.
     `synthetic_sample` (see `build_synthetic_llm_sample`) is appended to the prompt.
+    `llm_decides_count` lets the LLM choose any number from `target_min` to `target_max`; it is
+    then asked again only when fewer than `target_min` valid KPIs came back.
     `ensure_minimum` fills a short LLM answer up to `target_min` from metadata; those KPIs
     carry a validation note and are counted in `pipeline_diagnostics`.
     """
@@ -798,16 +844,32 @@ def recommend_kpis(
         if not d.is_hidden
     }
 
+    if llm_decides_count:
+        count_rule = (
+            f"YOU decide how many KPIs this model deserves: between {target_min} and {target_max}. Choose the number from the metadata: "
+            "one KPI per distinct business question, fewer when measures overlap (net and gross versions of the same amount count as one). "
+            "Return them most important first and explain the number in \"count_rationale\"."
+        )
+        no_short_list = ""
+    else:
+        count_rule = (
+            f"Select the {target_min} to {target_max} strongest, non-redundant KPIs (prefer {target_max} when sufficient valid measures exist; "
+            f"select {target_min} when only five strong distinct KPIs are available; return fewer than {target_min} ONLY when fewer than "
+            f"{target_min} genuinely valid, distinct KPIs can be constructed from the metadata)."
+        )
+        no_short_list = f", and never return only 1-2 KPIs when the metadata supports {target_min}-{target_max} distinct business KPIs"
+
     system_prompt = f"""You are a universal enterprise SAP Analytics & BI Consultant.
 Analyze the provided sanitized CDS metadata only (neither actual nor synthetic data rows are ever provided). Never assume a predefined domain, model name, or industry.
 
 First, infer the CDS view's business domain, core business process, key analytical questions, meaningful measures/dimensions, and currency/unit conventions purely from the metadata.
 
-Select the {target_min} to {target_max} strongest, non-redundant KPIs (prefer {target_max} when sufficient valid measures exist; select {target_min} when only five strong distinct KPIs are available; return fewer than {target_min} ONLY when fewer than {target_min} genuinely valid, distinct KPIs can be constructed from the metadata).
+{count_rule}
 Consider all distinct business perspectives supported by metadata: overall performance, financial exposure, operational performance, growth/achievement ratios, risk/exceptions (including valid KPIs whose current value may be zero), and volume/activity.
 When fewer than {target_max} direct additive measures exist, evaluate mathematically valid derived KPIs (e.g., achievement %, overdue %, net variance) using compatible units/currencies and exact measure technical_name values.
 Every KPI is shown with its growth rate % against the prior year, so prefer KPIs for which that comparison means something to the customer.
-Never generate weak, redundant, or invented KPIs, and never return only 1-2 KPIs when the metadata supports {target_min}-{target_max} distinct business KPIs.
+Never generate weak, redundant, or invented KPIs{no_short_list}.
+KPI names are read by customers who do not know SAP: use everyday business words ("Net Sales", "Gross Margin %", "Units Sold"), never field names, currency codes or abbreviations. "business_explanation" follows the same rule.
 
 STRICT RULES:
 1. NEVER invent measures, columns, or calculations unsupported by the metadata.
@@ -878,7 +940,11 @@ Each object inside "kpis" MUST include:
     # Deduplicate measures in user_prompt: send eligible_measure_allowlist once instead of repeating them inside metadata_payload
     compact_meta = {k: v for k, v in metadata_payload.items() if k != "measures"}
     user_prompt = (
-        f"REQUIRED KPI COUNT: Select {target_max} (minimum {target_min}) DISTINCT, valid, high-value KPIs.\n"
+        (
+            f"KPI COUNT: your decision, from {target_min} to {target_max} DISTINCT, valid, high-value KPIs.\n"
+            if llm_decides_count else
+            f"REQUIRED KPI COUNT: Select {target_max} (minimum {target_min}) DISTINCT, valid, high-value KPIs.\n"
+        ) +
         f"AUTHORITATIVE ALLOWED EXACT MEASURE NAMES ({len(eligible_measure_allowlist)}): "
         + json.dumps([m["technical_name"] for m in eligible_measure_allowlist]) + "\n"
         "STRICT GROUNDING: You MUST reference ONLY exact field names from the allowlist above. "
@@ -1005,6 +1071,7 @@ Each object inside "kpis" MUST include:
     # Centralized global continuation strategy: aim for target_max (6), minimum target_min (5)
     total_candidates_seen = len(raw_candidates)
     raw_gemini_count = len(raw_candidates) if generation_source != "metadata_fallback" else 0
+    wanted = target_min if llm_decides_count else target_max
     continuation_calls = 0
     continuation_stop_reason = "not_needed"
     if generation_source != "metadata_fallback" and has_llm_key:
@@ -1023,19 +1090,19 @@ Each object inside "kpis" MUST include:
                 cm.formula for cm in derived_opps
                 if ("formula", re.sub(r"\s+", "", cm.formula).lower()) not in seen_concepts
             ]
-            if len(accepted) >= target_max:
+            if len(accepted) >= wanted:
                 continuation_stop_reason = "target_reached"
                 break
             if not unused_measures and not unused_derived:
                 continuation_stop_reason = "no_unused_measures_or_formulas"
                 break
-            needed = target_max - len(accepted)
+            needed = wanted - len(accepted)
             rej_hint = f"\nPreviously REJECTED KPIs & reasons (DO NOT repeat these field names or errors): {rejected_reasons[-6:]}" if rejected_reasons else ""
             derived_hint = f"\nValid derived formula opportunities: {unused_derived[:6]}" if unused_derived else ""
             compact_followup = (
                 f"Model: {classified_model.model_id} ({classified_model.display_name}).\n"
                 f"Previously accepted KPIs ({len(accepted)}): {[r.kpi_name for r in accepted]} using {sorted(used_measures)}.\n"
-                f"Target: {target_max} distinct valid KPIs (minimum {target_min}). Need {needed} more.\n"
+                f"Target: {wanted} distinct valid KPIs (minimum {target_min}). Need {needed} more.\n"
                 f"ALLOWED EXACT MEASURE NAMES: {sorted(valid_measures.keys())}.\n"
                 f"Unused valid measures: {unused_measures}.{derived_hint}{rej_hint}\n"
                 f"Valid dimensions: {sorted(valid_dimensions.keys())[:20]}.\n"

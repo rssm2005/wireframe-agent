@@ -141,7 +141,7 @@ function bucketRows(rows, keyFn) {
  * Time fields line up by month or quarter, so both years share one axis.
  * Other fields are ranked by current year value and cut to `limit`.
  */
-export function buildChartView({ split, dimension, aggregate, limit = 8, rank = 'all', name = '' }) {
+export function buildChartView({ split, dimension, aggregate, limit = 8, rank = 'all', name = '', growthOptions = {} }) {
   const all = [...split.current, ...split.prior];
   const grain = dimension ? timeGrain(dimension, all.find((r) => text(r?.[dimension]))?.[dimension]) : null;
 
@@ -161,7 +161,9 @@ export function buildChartView({ split, dimension, aggregate, limit = 8, rank = 
   let keys = Array.from(new Set([...cur.keys(), ...pri.keys()]));
   const total = keys.length;
   if (grain === 'month') {
-    keys = keys.length >= 6 ? MONTHS.map((_, i) => i + 1) : keys.sort((a, b) => a - b);
+    keys.sort((a, b) => a - b);
+    // Gaps inside the year stay visible; months after the last one with data are left out.
+    if (keys.length >= 6) keys = MONTHS.map((_, i) => i + 1).filter((m) => m <= keys[keys.length - 1]);
   } else if (grain) {
     keys.sort((a, b) => String(a).localeCompare(String(b), undefined, { numeric: true }));
   } else {
@@ -187,12 +189,20 @@ export function buildChartView({ split, dimension, aggregate, limit = 8, rank = 
     current,
     prior,
     hasPrior: prior.some((v) => v !== null),
-    growth: keys.map((_, i) => growth(name, current[i], prior[i])),
+    growth: keys.map((_, i) => growth(name, current[i], prior[i], growthOptions)),
     rawValues,
     bucketsCurrent: keys.map((k) => cur.get(k) || []),
     shown: keys.length,
     total: grain ? keys.length : total,
   };
+}
+
+/** Monthly values of one measure in the current year, for the line inside a KPI card. */
+export function monthlyHistory(split, evalFn) {
+  const field = split.fields?.monthField;
+  if (!field) return [];
+  const byMonth = bucketRows(split.current, (r) => monthOf(r?.[field]));
+  return [...byMonth.keys()].sort((a, b) => a - b).map((m) => evalFn(byMonth.get(m)));
 }
 
 /** Labels of the months that have current year data, e.g. "Jan - Nov". */

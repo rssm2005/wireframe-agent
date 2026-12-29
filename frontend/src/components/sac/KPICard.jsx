@@ -93,7 +93,6 @@ const KPICard = ({
       <div className="sac-kpi-top-row" style={{ alignItems: 'flex-start' }}>
         <span className="sac-kpi-title" title={title}>{title}</span>
         <div style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', flexShrink: 0, marginTop: '1px' }}>
-          {!isUnavailable && displayUnit && <span className="sac-kpi-unit">{displayUnit}</span>}
           {isEditMode && onEdit && (
             <button
               type="button"
@@ -114,7 +113,8 @@ const KPICard = ({
 
       <div className="sac-kpi-mid">
         <span className={`sac-kpi-value ${isUnavailable ? 'muted' : ''}`}>
-          {isUnavailable ? 'Unavailable' : value}
+          {isUnavailable ? 'Not available' : value}
+          {!isUnavailable && displayUnit && <span className="sac-kpi-unit">{displayUnit}</span>}
         </span>
         {!isUnavailable && Array.isArray(series) && series.length >= 2 && (
           <KPITrendIndicator
@@ -133,7 +133,6 @@ const KPICard = ({
         {!isUnavailable && varianceText && (
           <span
             className={`sac-kpi-delta ${statusClass}`}
-            style={{ color: resolved.color }}
           >
             {varianceText}
           </span>

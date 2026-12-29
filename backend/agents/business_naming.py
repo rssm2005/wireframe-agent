@@ -145,6 +145,28 @@ def humanize_cds_label(
     return clean or technical_name
 
 
+def clean_dashboard_text(value: Any, max_len: int, technical_names: Optional[List[str]] = None) -> Optional[str]:
+    """Return LLM text that is fit for a customer-facing dashboard, or None when it is not."""
+    text = re.sub(r"\s+", " ", str(value or "")).strip().rstrip(".")
+    if len(text) < 4 or len(text) > max_len or contains_technical_token(text, technical_names):
+        return None
+    return text
+
+
+def business_model_name(raw: Optional[str], fallback: str = "Business Performance") -> str:
+    """
+    Turn a CDS description into a topic customers understand:
+    "SP: Sales Analysis Flat (reconciliation only)" -> "Sales Analysis".
+    """
+    text = re.sub(r"\([^)]*\)|\[[^\]]*\]", " ", str(raw or ""))
+    text = re.sub(r"^\s*[A-Z0-9]{1,5}\s*[:\-]\s+", "", text)
+    if "_" in text:
+        return fallback
+    text = re.sub(r"\b(CDS|DDIC|flat|view|query|cube|consumption|basic|interface|entity|test|copy|v\d+)\b", " ", text, flags=re.IGNORECASE)
+    text = re.sub(r"\s+", " ", _split_camel_and_underscores(text)).strip(" -:,")
+    return text if len(text) >= 4 else fallback
+
+
 def _validate_business_title(
     title: str,
     measure: ClassifiedField,

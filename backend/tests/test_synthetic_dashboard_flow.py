@@ -85,8 +85,8 @@ def analyze(monkeypatch):
         def route(_provider, _model_name, system_prompt, user_prompt, api_key=None):
             llm_client.assert_no_business_records(system_prompt, user_prompt)
             prompts.append(system_prompt + user_prompt)
-            kind = "kpis" if "REQUIRED KPI COUNT" in user_prompt else "filters" if "allowed_control_types" in user_prompt else "charts"
-            return json.dumps({kind: answers.get(kind, [])})
+            kind = "kpis" if "KPI COUNT:" in user_prompt else "filters" if "allowed_control_types" in user_prompt else "charts"
+            return json.dumps({**answers.get("profile", {}), kind: answers.get(kind, [])})
 
         llm_client.reset_provider_health()
         for key in ("GEMINI_API_KEY_2", "GROQ_API_KEY", "OPENROUTER_API_KEY", "PRIMARY_PROVIDER", "PRIMARY_MODEL"):
@@ -99,6 +99,8 @@ def analyze(monkeypatch):
         })
         llm_client.reset_provider_health()
         assert res.status_code == 200, res.text
+        # What each question was about: the LLM is asked again only when it returned too little.
+        run.kinds = ["kpis" if "KPI COUNT:" in p or "Previously accepted KPIs" in p else "filters" if "allowed_control_types" in p else "charts" for p in prompts]
         return res.json(), prompts
     return run
 
@@ -152,7 +154,7 @@ def test_dimensions_are_never_offered_as_summed_kpis(analyze):
 
 def _view(**chart):
     return {
-        "title": "Sales", "currency": "EUR", "tabs": ["Sales"], "notes": ["One"],
+        "title": "Sales", "currency": "EUR",
         "filters": [{"label": "Year", "value": "2026 vs 2025", "highlighted": True}],
         "kpis": [{"title": "Net Amount", "value": "1.14 M", "unit": "EUR", "prior": "PY 1.05 M", "growth": "+8.6%", "status": "favorable"}],
         "charts": [chart],
@@ -183,3 +185,91 @@ def test_export_shows_a_message_for_a_chart_without_data():
     slide = Presentation(io.BytesIO(res.content)).slides[0]
     assert not any(s.has_chart for s in slide.shapes)
     assert any(s.has_text_frame and s.text_frame.text == "Nothing here" for s in slide.shapes)
+
+
+def _chart(title, measure, dimension, chart_type="bar_column", layer="supporting"):
+    return {"businessTitle": title, "chart_type": chart_type, "measure": measure, "dimensions": [dimension],
+            "aggregation": "SUM", "story_layer": layer}
+
+
+THREE_CHARTS = [
+    _chart("Net Sales by Product Line", "NetAmount", "MaterialGroup"),
+    _chart("Monthly Net Sales", "NetAmount", "BillingDocumentDate", "line", "primary"),
+    _chart("Cost by Customer", "CostAmount", "SoldToParty"),
+]
+
+
+def test_llm_chooses_the_number_of_charts_and_their_order(analyze):
+    body, _ = analyze({**ONE_OF_EACH, "charts": THREE_CHARTS, "profile": {
+        "dashboard_title": "Sales and Cost Performance", "dashboard_subtitle": "Where sales grow and what they cost"}})
+    charts = body["recommended_charts"]
+    assert [c["title"] for c in charts] == ["Monthly Net Sales", "Net Sales by Product Line", "Cost by Customer"]
+    assert [c["story_layer"] for c in charts] == ["primary", "supporting", "supporting"]
+    assert analyze.kinds.count("charts") == 1, "three charts are enough, so the LLM is not asked for more"
+    assert body["dashboard_profile"]["title"] == "Sales and Cost Performance"
+
+
+def test_technical_titles_are_replaced(analyze):
+    body, _ = analyze({**ONE_OF_EACH, "charts": [_chart("NetAmount by MaterialGroup", "NetAmount", "MaterialGroup"), *THREE_CHARTS[1:]],
+                       "profile": {"dashboard_title": "ZC_TEST Overview"}})
+    assert body["dashboard_profile"]["title"] == "Sales"
+    for c in body["recommended_charts"]:
+        assert "NetAmount" not in c["title"] and "MaterialGroup" not in c["title"]
+
+
+def test_record_dates_never_reach_the_llm(analyze):
+    _, prompts = analyze(ONE_OF_EACH)
+    dates = {str(r["BillingDocumentDate"]) for r in _actual_rows()}
+    assert not any(d in p for d in dates for p in prompts)
+
+
+def test_privacy_guard_blocks_values_from_the_current_records():
+    import contextvars
+
+    def check():
+        llm_client.protect_record_values([{"BillingDate": "20260314", "Customer": "C-4711-X", "Plant": "FIELD1000"}], '{"name": "FIELD1000"}')
+        llm_client.assert_no_business_records("", "Structure only, FIELD1000")
+        for leak in ('"periods": ["20260314"]', "customer=C-4711-X"):
+            with pytest.raises(llm_client.LLMPrivacyViolationError):
+                llm_client.assert_no_business_records("", leak)
+    contextvars.copy_context().run(check)
+
+
+def test_repeated_and_unverifiable_kpis_stay_off_the_dashboard():
+    from agents.kpi_formula_resolver import KPIFormulaResolution
+    from agents.kpi_recommender import KpiRecommendation, prune_kpis_for_display
+
+    def kpi(name, field, **kw):
+        return KpiRecommendation(kpi_id=name, kpi_name=name, source_measure=field, business_explanation="", reason_for_selection="", **kw)
+
+    rows = [{"Net": i, "Gross": i, "Cost": i / 2} for i in range(1, 9)]
+    blocked = kpi("Margin %", "Net", formula="SUM(Net)/SUM(Cost)*100",
+                  formula_resolution=KPIFormulaResolution(kpi_name="Margin %", technical_field_name="Net", verification_status="unverified", rejection_reason="currency unknown"))
+    why = []
+    kept = prune_kpis_for_display([kpi("Net", "Net"), blocked, kpi("Gross", "Gross"), kpi("Cost", "Cost")], rows, why)
+    assert [k.kpi_name for k in kept] == ["Net", "Cost"]
+    assert len(why) == 2 and "currency unknown" in why[0]
+
+
+def test_customer_facing_model_name():
+    from agents.business_naming import business_model_name
+    assert business_model_name("SP: Sales Analysis Flat (reconciliation only)") == "Sales Analysis"
+    assert business_model_name("ZI_SPZ_SALES") == "Business Performance"
+
+
+@pytest.mark.parametrize("count,primary", [(3, 1), (4, 1), (5, 2), (6, 2)])
+def test_export_shows_every_chart_inside_the_slide_without_overlap(count, primary):
+    chart = {"kind": "ranked", "categories": ["A", "B"], "series": [{"name": "CY 2026", "values": [2, 1]}]}
+    view = {**_view(), "charts": [{**chart, "title": f"Chart {i}"} for i in range(count)], "primary_count": primary,
+            "insight": "Net Sales grew 8.6% year over year.", "data_label": "Actual SAP records"}
+    res = TestClient(main.app).post("/api/v2/dashboard-view.pptx", json=view)
+    assert res.status_code == 200, res.text
+    prs = Presentation(io.BytesIO(res.content))
+    shapes = list(prs.slides[0].shapes)
+    boxes = [(s.left, s.top, s.left + s.width, s.top + s.height) for s in shapes if s.has_chart]
+    assert len(boxes) == count
+    for i, (l, t, r, b) in enumerate(boxes):
+        assert l >= 0 and t >= 0 and r <= prs.slide_width and b <= prs.slide_height
+        assert all(r <= l2 or r2 <= l or b <= t2 or b2 <= t for l2, t2, r2, b2 in boxes[i + 1:])
+    words = " ".join(s.text_frame.text for s in shapes if s.has_text_frame)
+    assert "Actual SAP records" in words and "Net Sales grew 8.6%" in words

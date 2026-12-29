@@ -223,7 +223,8 @@ class SyntheticBusinessDataGenerator:
             template_shift = {i: rng.uniform(-0.01, 0.01) for i in order}
         else:
             # Default "mixed": balanced positive, negative, and flat variation across segments/periods
-            base_growth = 0.0
+            # A clear overall direction, so the headline KPIs do not all read about 0%.
+            base_growth = rng.choice([-1, 1, 1]) * rng.uniform(0.03, 0.07)
             month_shift = {
                 m: rng.uniform(-0.10, 0.10)
                 for m in months

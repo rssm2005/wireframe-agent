@@ -7,11 +7,13 @@ const NON_CHART_TYPES = new Set([
   'text',
 ]);
 
+const MAX_PRIMARY = 2;
+
 /**
- * Single authoritative grouping contract for the global 2+3 analytical chart layout.
- * Strictly groups by explicit `story_layer` ('primary' | 'supporting') — never by array position.
- * Excludes tables and other non-chart widget types, never silently reclassifies invalid layers,
- * and emits an explicit shortfall diagnostic whenever 2 primary + 3 supporting are not met.
+ * Places charts in the two story rows. The LLM decides how many charts there are, so every
+ * count is valid: the first two `primary` charts form row 1 and all others follow below.
+ * Charts without a layer (added by hand) and extra primary ones go to the supporting rows,
+ * so no chart disappears. Tables and other non-chart widgets are left out and reported.
  */
 export function groupAnalyticalChartsByStoryLayer(
   items = [],
@@ -20,56 +22,30 @@ export function groupAnalyticalChartsByStoryLayer(
     getStoryLayer = (item) => item?.story_layer || null,
   } = {},
 ) {
-  const safeItems = Array.isArray(items) ? items : [];
-  const primaryAll = [];
-  const supportingAll = [];
-  const excludedNonChart = [];
-  const unassigned = [];
+  const primaryCharts = [];
+  const supportingCharts = [];
+  let excluded = 0;
 
-  for (const item of safeItems) {
-    const rawType = String(getChartType(item) || '').trim().toLowerCase();
-    if (NON_CHART_TYPES.has(rawType)) {
-      excludedNonChart.push(item);
-      continue;
-    }
-    const layer = String(getStoryLayer(item) || '').trim().toLowerCase();
-    if (layer === 'primary') {
-      primaryAll.push(item);
-    } else if (layer === 'supporting') {
-      supportingAll.push(item);
-    } else {
-      unassigned.push(item);
-    }
+  for (const item of Array.isArray(items) ? items : []) {
+    if (NON_CHART_TYPES.has(String(getChartType(item) || '').trim().toLowerCase())) excluded += 1;
+    else if (String(getStoryLayer(item) || '').trim().toLowerCase() === 'primary' && primaryCharts.length < MAX_PRIMARY) primaryCharts.push(item);
+    else supportingCharts.push(item);
   }
-
-  const primaryCharts = primaryAll.slice(0, 2);
-  const supportingCharts = supportingAll.slice(0, 3);
-  const overflowCount = Math.max(0, primaryAll.length - 2) + Math.max(0, supportingAll.length - 3);
-  const totalShown = primaryCharts.length + supportingCharts.length;
-  const isComplete = primaryCharts.length === 2 && supportingCharts.length === 3;
-
-  const issues = [];
-  if (primaryCharts.length < 2) issues.push(`${primaryCharts.length}/2 primary`);
-  if (supportingCharts.length < 3) issues.push(`${supportingCharts.length}/3 supporting`);
-  if (unassigned.length > 0) issues.push(`${unassigned.length} missing story_layer`);
-  if (excludedNonChart.length > 0) issues.push(`${excludedNonChart.length} non-chart excluded`);
-  if (overflowCount > 0) issues.push(`${overflowCount} overflow`);
-
-  const message = isComplete
-    ? null
-    : `Incomplete analytical chart set (${totalShown}/5 charts: ${issues.join(', ')}).`;
 
   return {
     primaryCharts,
     supportingCharts,
     diagnostics: {
-      isComplete,
+      isComplete: excluded === 0,
       primaryCount: primaryCharts.length,
       supportingCount: supportingCharts.length,
-      excludedNonChartCount: excludedNonChart.length,
-      unassignedCount: unassigned.length,
-      overflowCount,
-      message,
+      excludedNonChartCount: excluded,
+      message: excluded ? `${excluded} table or KPI widget${excluded > 1 ? 's are' : ' is'} not shown in the chart area.` : null,
     },
   };
+}
+
+/** Columns of the supporting grid: one row for up to 3 charts, 2 x 2 for 4, rows of 3 beyond that. */
+export function supportingColumns(count) {
+  return count === 4 ? 2 : Math.min(3, Math.max(1, count));
 }

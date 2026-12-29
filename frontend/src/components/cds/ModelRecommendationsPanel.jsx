@@ -2,7 +2,7 @@ import { useState } from 'react';
 import {
   Sparkles, BarChart3, Filter, Plus, CheckSquare, Square, Pencil, Trash2, ArrowUp, ArrowDown, Loader2, LayoutDashboard, X,
 } from 'lucide-react';
-import { groupAnalyticalChartsByStoryLayer } from '../../utils/chartLayoutContract';
+import { groupAnalyticalChartsByStoryLayer, supportingColumns } from '../../utils/chartLayoutContract';
 import { buildKpiView, resolvePeriodFields, splitCurrentPrior, visibleDimensions } from '../../utils/dashboardViewModel';
 import { evalKpiValue } from '../../utils/kpiEvaluation';
 
@@ -59,6 +59,7 @@ const ModelRecommendationsPanel = ({
   const kpis = analysis?.scored_kpis || [];
   const charts = analysis?.recommended_charts || [];
   const filters = analysis?.recommended_filters || [];
+  const profile = analysis?.dashboard_profile || {};
   const acceptedKpis = acceptedKpiIdsByModel[currentModelId] || new Set();
   const acceptedCharts = acceptedChartIdsByModel[currentModelId] || new Set();
   const acceptedFilters = acceptedFilterIdsByModel[currentModelId] || new Set();
@@ -72,6 +73,8 @@ const ModelRecommendationsPanel = ({
     name: kpi.kpi_name,
     split: sampleSplit,
     evalFn: (rows) => evalKpiValue(rows, kpi, measures.find((m) => m.technical_name === kpi.source_measure)),
+    direction: kpi.intelligence_decision?.business_direction || null,
+    isPercentMetric: kpi.format_hint === 'percent' || /\*\s*100/.test(kpi.formula || ''),
   }).growth;
 
   if (!analysis) {
@@ -133,14 +136,15 @@ const ModelRecommendationsPanel = ({
         <div className="demo-card-header">
           <div>
             <h3>
-              <Sparkles size={17} color="#1769C2" /> {currentModelId} — Recommended KPI Widgets
+              <Sparkles size={17} color="#1769C2" /> Recommended KPIs
             </h3>
             <p className="demo-subtitle">
               Calculated strictly from {analysis.lineage?.actual_count ?? 20} actual records ({analysis.lineage?.data_origin}).
               {' '}Source: <strong>{analysis.kpi_provider ? `${analysis.kpi_provider}${analysis.kpi_model ? ` (${analysis.kpi_model})` : ''}` : (analysis.generation_source || 'metadata_fallback')}</strong>.
               {' '}Recommended: <strong>{kpis.length}</strong> · Accepted: {acceptedKpis.size}/{kpis.length}.
             </p>
-            {kpis.length < 5 && (analysis.kpi_validation || analysis.recommendation_count_status) && (
+            {profile.kpi_count_rationale && <p className="demo-subtitle"><strong>Why {kpis.length} KPIs:</strong> {profile.kpi_count_rationale}</p>}
+            {kpis.length < 3 && (analysis.kpi_validation || analysis.recommendation_count_status) && (
               <div
                 data-testid="kpi-shortfall-diagnostic"
                 style={{
@@ -221,7 +225,7 @@ const ModelRecommendationsPanel = ({
                 </div>
 
                 <div className="sac-rec-footer">
-                  <span style={{ fontSize: '0.69rem', color: '#64748B', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={k.reason_for_selection}>
+                  <span style={{ fontSize: '0.69rem', color: '#64748B', lineHeight: 1.35 }} title={k.reason_for_selection}>
                     {k.reason_for_selection || k.source_measure}
                   </span>
                   <div className="sac-rec-filter-actions">
@@ -243,11 +247,12 @@ const ModelRecommendationsPanel = ({
         <div className="demo-card-header">
           <div>
             <h3>
-              <BarChart3 size={17} color="#1769C2" /> {currentModelId} — Recommended Analytical Charts
+              <BarChart3 size={17} color="#1769C2" /> Recommended Charts
             </h3>
             <p className="demo-subtitle">
-              Strictly validated against SACVisualizationRegistry. Accepted: {acceptedCharts.size}/{charts.length}.
+              Accepted: {acceptedCharts.size}/{charts.length}. All chart types exist in SAP Analytics Cloud.
             </p>
+            {profile.chart_count_rationale && <p className="demo-subtitle"><strong>Why {charts.length} charts:</strong> {profile.chart_count_rationale}</p>}
           </div>
           <button type="button" className="btn-toggle" onClick={() => onOpenCustomChart(currentModelId)}>
             <Plus size={14} /> Create Custom Chart
@@ -331,7 +336,7 @@ const ModelRecommendationsPanel = ({
                 </div>
 
                 <div className="sac-rec-footer">
-                  <span style={{ fontSize: '0.69rem', color: '#64748B', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={ch.analytical_question || ch.business_purpose}>
+                  <span style={{ fontSize: '0.69rem', color: '#64748B', lineHeight: 1.35 }} title={ch.analytical_question || ch.business_purpose}>
                     {ch.analytical_question || ch.sac_display_name}
                   </span>
                   <div className="sac-rec-filter-actions">
@@ -377,6 +382,7 @@ const ModelRecommendationsPanel = ({
               {recSupportingCharts.length > 0 && (
                 <div
                   className="sac-supporting-chart-row"
+                  style={{ '--support-cols': supportingColumns(recSupportingCharts.length) }}
                   data-testid="rec-supporting-chart-row"
                 >
                   {recSupportingCharts.map((ch) => (
@@ -396,7 +402,7 @@ const ModelRecommendationsPanel = ({
         <div className="demo-card-header">
           <div>
             <h3>
-              <Filter size={17} color="#1769C2" /> {currentModelId} — Recommended Input Filters
+              <Filter size={17} color="#1769C2" /> Recommended Filters
             </h3>
             <p className="demo-subtitle">
               Analyzed {analysis.filter_validation?.total_dimensions_analyzed ?? dims.length} CDS dimensions ({analysis.filter_generation_source || 'metadata_fallback'}). Accepted: {acceptedFilters.size}/{filters.length}.
@@ -464,7 +470,7 @@ const ModelRecommendationsPanel = ({
                 </div>
 
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', paddingTop: '8px', borderTop: '1px solid #EEF3F8' }}>
-                  <span style={{ fontSize: '0.69rem', color: '#64748B', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={flt.rationale}>
+                  <span style={{ fontSize: '0.69rem', color: '#64748B', lineHeight: 1.35 }} title={flt.rationale}>
                     {flt.rationale}
                   </span>
                   <div className="sac-rec-filter-actions">

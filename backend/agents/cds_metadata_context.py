@@ -106,7 +106,7 @@ def _sanitize_model_parameters(model_parameters: Optional[Any]) -> List[Dict[str
     return params_out
 
 
-def _bucket_cardinality(distinct_count: Optional[int]) -> str:
+def bucket_cardinality(distinct_count: Optional[int]) -> str:
     if distinct_count is None:
         return "unknown"
     if distinct_count <= 5:
@@ -136,7 +136,7 @@ def build_coarse_field_stats(
         has_nulls = any(v is None or (isinstance(v, str) and v.strip() == "") for v in vals)
         non_null = {str(v) for v in vals if v is not None and not (isinstance(v, str) and v.strip() == "")}
         stats[name] = {
-            "cardinality_bucket": _bucket_cardinality(len(non_null)),
+            "cardinality_bucket": bucket_cardinality(len(non_null)),
             "has_nulls": has_nulls,
         }
     return stats

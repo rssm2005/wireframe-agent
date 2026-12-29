@@ -43,6 +43,7 @@ from agents.business_naming import (
     _validate_business_title,
     build_deterministic_chart_title,
     build_grounded_chart_insight,
+    clean_dashboard_text,
     contains_technical_token,
     detect_business_domain,
     enrich_chart_titles_with_llm,
@@ -54,7 +55,7 @@ from agents.kpi_recommender import KpiRecommendation, _kpi_priority
 from agents.kpi_scoring import CustomKpiInput, KPIDefinitionValidator
 from agents.sac_blueprint_generator import SACBlueprintGenerator
 from agents.wireframe_builder import DashboardFilterSpec, WireframeResponse
-from agents.cds_metadata_context import _infer_time_granularity
+from agents.cds_metadata_context import _infer_time_granularity, bucket_cardinality
 from agents.synthetic_data import synthetic_sample_prompt
 from utils.field_semantics import is_sensitive_name
 from clients.llm_client import AIExecutionTraceEntry, generate_recommendation_with_meta
@@ -163,6 +164,7 @@ class ChartRecommendationService:
 
     def __init__(self):
         self.last_execution_traces: List[AIExecutionTraceEntry] = []
+        self.last_dashboard_profile: Dict[str, Optional[str]] = {}
 
     def recommend(
         self,
@@ -172,8 +174,16 @@ class ChartRecommendationService:
         prepared_context: Optional[Dict[str, Any]] = None,
         deadline_monotonic: Optional[float] = None,
         synthetic_sample: Optional[Dict[str, Any]] = None,
+        min_charts: Optional[int] = None,
     ) -> List[ChartRecommendationItem]:
+        """
+        `min_charts` lets the LLM choose the number of charts between `min_charts` and
+        `max_charts`. Its order and row placement are then kept, and it is asked again only
+        when fewer than `min_charts` valid charts came back. Without it the target is
+        `max_charts`. The LLM's own dashboard title is kept in `last_dashboard_profile`.
+        """
         self.last_execution_traces = []
+        self.last_dashboard_profile = {"title": None, "subtitle": None, "count_rationale": None}
         chart_trace = AIExecutionTraceEntry(component_name="chart_recommendations", status="fallback")
         prof_dims = {d.technical_name: d for d in understanding.dimension_profiles}
         meas_candidates = [
@@ -219,8 +229,14 @@ class ChartRecommendationService:
                 "display_name": model.display_name,
                 "business_context": domain,
                 "dashboard_objective": f"Executive analytical dashboard for {model.display_name}",
-                "time_coverage": understanding.time_coverage,
-                "comparison_feasibility": understanding.comparison_feasibility,
+                # Flags only: the periods and years themselves are values from SAP records.
+                "time_coverage": {
+                    "has_time_dimension": bool(understanding.time_coverage.get("has_time_dimension")),
+                    "primary_time_field": understanding.time_coverage.get("primary_time_field"),
+                },
+                "comparison_feasibility": {
+                    k: v for k, v in understanding.comparison_feasibility.items() if isinstance(v, bool)
+                },
                 "hierarchies": hierarchies,
                 "calculated_measures": calc_defs,
                 "measures": [
@@ -244,8 +260,9 @@ class ChartRecommendationService:
                         "data_type": d.data_type,
                         "category": d.dimension_category.value if d.dimension_category else "other",
                         "is_key": d.is_key,
-                        "cardinality": prof_dims[d.technical_name].cardinality if d.technical_name in prof_dims else None,
-                        "uniqueness_ratio": prof_dims[d.technical_name].uniqueness_ratio if d.technical_name in prof_dims else None,
+                        "cardinality_bucket": bucket_cardinality(
+                            prof_dims[d.technical_name].cardinality if d.technical_name in prof_dims else None
+                        ),
                     }
                     for d in dim_map.values()
                 ],
@@ -258,8 +275,15 @@ class ChartRecommendationService:
                 "You are a senior Business Intelligence Consultant and SAP Analytics Cloud Architect advising executives.\n"
                 "Core question before choosing ANY chart: 'If I were the business manager responsible for this process, "
                 "which charts would I absolutely need to monitor to understand performance, identify problems, and make better decisions?'\n"
-                f"Select up to 5 business-critical, non-redundant charts organized in a 2+3 business-first hierarchy "
-                "(recommend fewer if fewer genuinely useful insights exist; NEVER fabricate metrics, fields, or calculations):\n"
+                + (
+                    f"YOU decide how many charts this model deserves: between {min_charts} and {max_charts}. Few measures and "
+                    f"dimensions -> {min_charts}; several distinct business questions -> more. Every chart must answer a question no other "
+                    "chart or KPI answers. Return them in reading order, most important first, and explain the number in `count_rationale`. "
+                    "With 3 charts mark 1 as primary, otherwise mark 2. NEVER fabricate metrics, fields, or calculations:\n"
+                    if min_charts else
+                    "Select up to 5 business-critical, non-redundant charts organized in a 2+3 business-first hierarchy "
+                    "(recommend fewer if fewer genuinely useful insights exist; NEVER fabricate metrics, fields, or calculations):\n"
+                ) +
                 "- ROW 1 — 2 PRIMARY charts (highest business importance, decision value, and overall performance/risk).\n"
                 "- ROW 2 — 3 SUPPORTING charts that explain WHY the primary results occur (contributing factors, entity/product/org breakdowns, bottlenecks/exceptions). Do NOT repeat the primary chart.\n\n"
                 "Think in this order:\n"
@@ -292,9 +316,15 @@ class ChartRecommendationService:
                 "'Sales Revenue by Customer', 'Cost of Goods Sold by Material Group').\n"
                 "   - For time-based charts, use 'Monthly', 'Quarterly', or 'Yearly' (e.g., 'Monthly Net Sales Performance', 'Gross Margin by Year').\n"
                 "   - Avoid generic titles like 'Performance Analysis' or 'Data Distribution', raw CDS field names, or invented meanings.\n"
+                "   - The reader is a customer who has never seen SAP. Use everyday business words: 'Customer' not 'Sold-to Party', "
+                "'Product Line' not 'Material Group' or 'Hierarchy L1', 'Sales Region' not 'Sales Organization', 'Net Sales' not 'Net Amount'. "
+                "No currency codes, no abbreviations, no words like 'flat', 'query', 'view', 'item' or 'CDS'.\n"
+                "   - Also return `dashboard_title` (2-5 words naming the business topic, e.g. 'Sales and Margin Performance') and "
+                "`dashboard_subtitle` (max 80 characters, what the reader learns), under the same rules.\n"
                 "Charts with a time dimension or a category show the current year next to the prior year, with growth %. "
                 "Use the provided coarse cardinality buckets (`low`, `medium`, `high`) to avoid dimensions with too many values.\n"
-                "9. Return ONLY valid JSON: {\"business_process_summary\": ..., \"target_audience\": ..., \"charts\": [{"
+                "9. Return ONLY valid JSON: {\"dashboard_title\": ..., \"dashboard_subtitle\": ..., \"count_rationale\": ..., "
+                "\"business_process_summary\": ..., \"target_audience\": ..., \"charts\": [{"
                 "\"analytical_question\": ..., \"business_objective\": ..., \"businessTitle\": ..., \"businessDescription\": ..., "
                 "\"business_purpose\": ..., \"chart_type\": ..., \"measure\": ..., \"secondary_measure\": null|string, "
                 "\"dimensions\": [...], \"aggregation\": \"SUM\"|\"AVG\"|\"COUNT_DISTINCT\", "
@@ -345,6 +375,13 @@ class ChartRecommendationService:
                 parsed = None
                 chart_trace.error_category = f"invalid_json:{j_exc.msg}"
             raw_list = parsed.get("charts") if isinstance(parsed, dict) else None
+            if isinstance(parsed, dict):
+                names = [f.technical_name for f in model.fields]
+                self.last_dashboard_profile = {
+                    "title": clean_dashboard_text(parsed.get("dashboard_title"), 48, names),
+                    "subtitle": clean_dashboard_text(parsed.get("dashboard_subtitle"), 90, names),
+                    "count_rationale": clean_dashboard_text(parsed.get("count_rationale"), 240, names),
+                }
             if isinstance(raw_list, list):
                 llm_seen: Set[Tuple[str, Tuple[str, ...]]] = set()
                 llm_donut_used: Set[str] = set()
@@ -506,9 +543,10 @@ class ChartRecommendationService:
         continuation_accepted_count = 0
         # If Gemini returned some valid charts (< target_count), ask once for only the missing valid charts
         # (even if 0 candidates were rejected — the model may simply have returned fewer than 5).
-        if 0 < len(llm_recs) < target_count and isinstance(raw_list, list):
+        wanted = min(min_charts, target_count) if min_charts else target_count
+        if 0 < len(llm_recs) < wanted and isinstance(raw_list, list):
             continuation_attempted = True
-            needed = target_count - len(llm_recs)
+            needed = wanted - len(llm_recs)
             existing_sigs = [(r.measure, r.dimensions) for r in llm_recs]
             used_dims = {d for r in llm_recs for d in (r.dimensions or [])}
             eligible_dims = sorted(
@@ -664,7 +702,10 @@ class ChartRecommendationService:
                 logger.warning("LLM chart continuation failed for %s (%s)", model.model_id, exc)
 
         # Strictly Gemini-only chart selection: never invent or supplement charts deterministically.
-        final_llm = self._prioritize_and_assign_story_layers(llm_recs, model, understanding, max_charts=target_count) if llm_recs else []
+        if min_charts and llm_recs:
+            final_llm = self._keep_llm_order(llm_recs, target_count)
+        else:
+            final_llm = self._prioritize_and_assign_story_layers(llm_recs, model, understanding, max_charts=target_count) if llm_recs else []
         raw_total = (len(raw_list) if isinstance(raw_list, list) else 0) + continuation_candidates_count
         rej_list = rejected_reasons if isinstance(raw_list, list) else []
 
@@ -672,11 +713,11 @@ class ChartRecommendationService:
             chart_trace.provider = llm_res.provider
             chart_trace.model = llm_res.model
             chart_trace.status = "success"
-            diag_state = "complete" if len(final_llm) >= target_count else "insufficient_valid_recommendations"
+            diag_state = "complete" if len(final_llm) >= wanted else "insufficient_valid_recommendations"
             shortfall_msg = (
                 None
-                if len(final_llm) >= target_count
-                else f"Only {len(final_llm)} of {target_count} requested Gemini chart recommendations passed validation."
+                if len(final_llm) >= wanted
+                else f"Only {len(final_llm)} of {wanted} requested Gemini chart recommendations passed validation."
             )
         else:
             err_cat = chart_trace.error_category or "unknown"
@@ -1002,6 +1043,18 @@ class ChartRecommendationService:
             "repeated_types": repeated_types,
             "duplicate_pairs": duplicate_pairs,
         }
+
+    @staticmethod
+    def _keep_llm_order(recs: List[ChartRecommendationItem], max_charts: int) -> List[ChartRecommendationItem]:
+        """Keep the LLM's choice and order. Row 1 holds 2 charts, or 1 wide chart on a dashboard of 3 (or 1)."""
+        picked = [r for r in recs if (r.chart_type or "").lower() != "table"][:max_charts]
+        lead = 1 if len(picked) in (1, 3) else 2
+        # A stable sort moves charts the LLM called primary forward and leaves the rest as returned.
+        picked.sort(key=lambda r: r.story_layer != "primary")
+        for idx, item in enumerate(picked):
+            item.story_layer = "primary" if idx < lead else "supporting"
+            item.col_span = (12 if lead == 1 else 6) if idx < lead else (6 if len(picked) in (3, 4) else 4)
+        return picked
 
     def _prioritize_and_assign_story_layers(
         self,

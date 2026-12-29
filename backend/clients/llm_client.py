@@ -3,6 +3,7 @@ import random
 import re
 import threading
 import time
+from contextvars import ContextVar
 import requests
 from typing import Optional, List, Dict, Any, Tuple
 from pydantic import BaseModel
@@ -425,6 +426,25 @@ class LLMPrivacyViolationError(ValueError):
     """Raised when an outbound LLM prompt appears to contain raw business-record collections."""
 
 
+# Record values of the current request. Threads started with asyncio.to_thread inherit it.
+_PROTECTED_VALUES: ContextVar[frozenset] = ContextVar("protected_llm_values", default=frozenset())
+
+
+def protect_record_values(rows: List[Dict[str, Any]], metadata_text: str = "") -> int:
+    """
+    Block every later LLM request of this task that contains a value from `rows`.
+
+    Covers values of 6+ characters with a digit (dates, amounts, document and customer
+    numbers). Values that also occur in `metadata_text` are structural and stay allowed.
+    """
+    values = {str(v).strip() for r in rows or [] for k, v in r.items() if not str(k).startswith("__") and v is not None}
+    protected = frozenset(
+        v for v in values if len(v) >= 6 and any(ch.isdigit() for ch in v) and v not in metadata_text
+    )
+    _PROTECTED_VALUES.set(protected)
+    return len(protected)
+
+
 def assert_no_business_records(system_prompt: str, user_prompt: str) -> None:
     """
     Centralized outbound privacy guard executed before every external LLM request.
@@ -435,7 +455,15 @@ def assert_no_business_records(system_prompt: str, user_prompt: str) -> None:
     metadata, coarse cardinality buckets, and null-presence flags (including empty
     arrays like `"sample_rows": []`).
     """
+    protected = _PROTECTED_VALUES.get()
     for text in (system_prompt or "", user_prompt or ""):
+        if protected and (
+            any(tok in protected for tok in re.findall(r"[^\s\"',;:=()\[\]{}<>|]{6,}", text))
+            or any(v in text for v in protected if re.search(r"[\s\"',;:=()\[\]{}<>|]", v))
+        ):
+            raise LLMPrivacyViolationError(
+                "Outbound LLM request blocked by privacy guard: prompt contains a value from the SAP records."
+            )
         if _FORBIDDEN_BUSINESS_DATA_KEY_RE.search(text):
             raise LLMPrivacyViolationError(
                 "Outbound LLM request blocked by privacy guard: prompt contains forbidden business-record payload."
