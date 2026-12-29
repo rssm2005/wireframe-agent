@@ -1,5 +1,4 @@
-import { useRef, useEffect } from 'react';
-import ReactECharts from 'echarts-for-react';
+import EChart from './EChart';
 import { Info } from 'lucide-react';
 import { resolveSacChartType } from '../../utils/sacVisualizationRegistry';
 
@@ -35,23 +34,7 @@ const ChartCard = ({
   const canInteract = Boolean(onChartClick);
   const onEvents = canInteract ? { click: onChartClick } : undefined;
   const isDraggable = Boolean(isEditMode && draggable);
-  const bodyRef = useRef(null);
-  const chartRef = useRef(null);
   const effectiveHeight = (empty || unavailable) ? Math.min(height, 130) : height;
-
-  useEffect(() => {
-    const el = bodyRef.current;
-    if (!el || typeof ResizeObserver === 'undefined') return undefined;
-    const ro = new ResizeObserver(() => {
-      try {
-        chartRef.current?.getEchartsInstance()?.resize();
-      } catch {
-        // Ignore resize before chart mount
-      }
-    });
-    ro.observe(el);
-    return () => ro.disconnect();
-  }, []);
 
   return (
     <article
@@ -89,7 +72,7 @@ const ChartCard = ({
 
       {isEditMode && editToolbar}
 
-      <div ref={bodyRef} className={`sac-card-body ${fill ? 'is-fill' : ''}`} style={fill ? undefined : { height: `${effectiveHeight}px` }}>
+      <div className={`sac-card-body ${fill ? 'is-fill' : ''}`} style={fill ? undefined : { height: `${effectiveHeight}px` }}>
         <div className="sac-card-plot">
         {unavailable ? (
           <div className="sac-unavailable-box">
@@ -104,14 +87,7 @@ const ChartCard = ({
         ) : children ? (
           children
         ) : option ? (
-          <ReactECharts
-            ref={chartRef}
-            option={{ animation: true, animationDuration: 260, ...option }}
-            notMerge={true}
-            style={{ height: '100%', width: '100%' }}
-            opts={{ renderer: 'svg' }}
-            onEvents={onEvents}
-          />
+          <EChart option={{ animation: true, animationDuration: 260, ...option }} onEvents={onEvents} />
         ) : (
           <div className="sac-empty-box">{emptyMessage}</div>
         )}

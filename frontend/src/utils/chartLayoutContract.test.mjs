@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 import { buildRankedComparison, stableColors } from '../components/sac/comparisonChartOptions.js';
 import { scaleFor, scaleOption } from './chartScale.js';
 import { growthLineGeometry, pickPoints } from './growthLine.js';
-import { growthPath, splitCurrentPrior } from './dashboardViewModel.js';
+import { resolveChartSeriesAggregation } from './kpiEvaluation.js';
+import { growthPath, inPeriod, splitCurrentPrior } from './dashboardViewModel.js';
 import { groupAnalyticalChartsByStoryLayer, supportingColumns } from './chartLayoutContract.js';
 
 test('Explicit story_layer grouping handles unexpected Gemini order accurately', () => {
@@ -100,4 +101,15 @@ test('Picking the prior year compares it with the earlier year', () => {
   const rows = [{ Date: '20250110', __period: 'CY' }, { Date: '20240110', __period: 'PY' }, { Date: '20230110', __period: 'PPY' }];
   const s = splitCurrentPrior(rows, { yearField: 'Date', monthField: 'Date' }, ['2024']);
   assert.deepEqual([s.cyLabel, s.pyLabel, s.current.length, s.prior.length], ['CY 2024', 'PY 2023', 1, 1]);
+});
+
+test('Picking one month keeps the same month of the prior year for the growth', () => {
+  const dec26 = (d) => d.slice(0, 6) === '202612';
+  assert.deepEqual(['202612', '202512', '202412', '202611', '20251231', '2025-12-05', ''].map((v) => inPeriod(v, dec26)), [true, true, false, false, true, true, false]);
+});
+
+test('A days measure is averaged when the CDS view declares AVG, and refused otherwise', () => {
+  const dso = { semantic_type: 'duration', additivity: 'non_additive', aggregation: 'AVG' };
+  assert.equal(resolveChartSeriesAggregation('DaysSalesOutstanding', { ...dso, annotations: { 'Aggregation.default': '#AVG' } }).mode, 'AVG');
+  assert.equal(resolveChartSeriesAggregation('DaysSalesOutstanding', dso).mode, 'UNVERIFIED');
 });

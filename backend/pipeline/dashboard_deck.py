@@ -12,7 +12,7 @@ from pydantic import BaseModel, Field
 from pptx import Presentation
 from pptx.chart.data import CategoryChartData
 from pptx.dml.color import RGBColor
-from pptx.enum.chart import XL_CHART_TYPE as T, XL_LABEL_POSITION as POS, XL_LEGEND_POSITION as LP
+from pptx.enum.chart import XL_CHART_TYPE as T, XL_LABEL_POSITION as POS, XL_LEGEND_POSITION as LP, XL_TICK_LABEL_POSITION as TICK
 from pptx.oxml import parse_xml
 from pptx.oxml.ns import nsdecls, qn
 from pptx.util import Inches as I, Pt
@@ -59,7 +59,7 @@ class ChartTile(BaseModel):
     title: str = Text
     note: str = Text
     kind: Literal["trend", "ranked", "columns", "donut", "combo", "empty"]
-    style: Literal["line", "column", "column_line"] = "column"
+    style: Literal["line", "column", "column_line", "side", "stack"] = "column"
     message: str = Text
     categories: List[str] = Field(default_factory=list, max_length=200)
     series: List[Series] = Field(default_factory=list, max_length=4)
@@ -200,9 +200,14 @@ def _compact(v: float) -> str:
 
 def _chart(slide, tile: ChartTile, x, y, w, h):
     rect(slide, x, y, w, h, border=LINE)
-    note_width = min(w * 0.45, len(tile.note) * 0.06 + 0.08)
+    # A donut's note goes under the title, as on screen, so the title keeps the full width.
+    under = tile.kind == "donut"
+    note_width = 0 if under else min(w * 0.45, len(tile.note) * 0.06 + 0.08)
     text(slide, x + 0.12, y + 0.06, w - note_width - 0.5, 0.26, _short(tile.title, w - note_width - 0.5, 10.5), 10.5, DARK, True)
-    text(slide, x + w - note_width - 0.1, y + 0.06, note_width, 0.26, _short(tile.note, note_width, 7.5), 7.5, GREY, align=3)
+    if under:
+        text(slide, x + 0.12, y + 0.28, w - 0.24, 0.2, tile.note, 7.5, GREY, align=2)
+    else:
+        text(slide, x + w - note_width - 0.1, y + 0.06, note_width, 0.26, _short(tile.note, note_width, 7.5), 7.5, GREY, align=3)
     points = [v for s in tile.series for v in s.values if v is not None]
     if tile.kind == "empty" or not tile.categories or not points:
         text(slide, x + 0.2, y + 0.4, w - 0.4, h - 0.5, tile.message or "No data for the selected filters", 9, GREY, align=2)
@@ -212,7 +217,7 @@ def _chart(slide, tile: ChartTile, x, y, w, h):
 
     series = [s.model_copy(update={"values": (s.values + [None] * len(tile.categories))[: len(tile.categories)]}) for s in tile.series]
     line_all = tile.kind == "trend" and tile.style == "line"
-    prior_line = len(series) > 1 and (tile.kind == "combo" or (tile.kind == "trend" and tile.style == "column_line"))
+    prior_line = len(series) > 1 and ((tile.kind == "combo" and tile.style not in ("side", "stack")) or (tile.kind == "trend" and tile.style == "column_line"))
     if tile.kind == "columns" or (tile.kind == "trend" and tile.style == "column"):
         series = series[::-1]  # prior year first, as in the template
     data = CategoryChartData()
@@ -226,7 +231,7 @@ def _chart(slide, tile: ChartTile, x, y, w, h):
     data.categories = labels
     for s in series:
         data.add_series(s.name, s.values)
-    kind = T.LINE_MARKERS if line_all else T.BAR_CLUSTERED if tile.kind == "ranked" else T.COLUMN_CLUSTERED
+    kind = T.LINE_MARKERS if line_all else T.BAR_CLUSTERED if tile.kind == "ranked" else T.COLUMN_STACKED if tile.style == "stack" else T.COLUMN_CLUSTERED
     ranked_growth = tile.kind == "ranked" and any(g.label for g in tile.growth)
     cx, cy, cw, ch = x + 0.05, y + 0.32, w - 0.1 - (0.6 if ranked_growth else 0), h - 0.36
     chart = slide.shapes.add_chart(kind, I(cx), I(cy), I(cw), I(ch), data).chart
@@ -239,14 +244,17 @@ def _chart(slide, tile: ChartTile, x, y, w, h):
         chart.category_axis.tick_labels.font.size = Pt(6.5)
     fmt = _number_format(series)
     _plain_axis(chart, fmt, visible=tile.kind != "ranked")
+    chart.category_axis.tick_label_position = TICK.LOW  # below the plot, also with negative values
 
     colors = {s.name: c for s, c in zip(tile.series, (BLUE, LIGHT, NAVY, ORANGE))}
     if line_all and len(tile.series) > 1:
         colors[tile.series[1].name] = SLATE
+    if tile.kind == "combo" and len(tile.series) > 1:
+        colors[tile.series[1].name] = ORANGE
     for s in chart.plots[0].series:
         _paint(s, colors.get(s.name, BLUE), as_line=line_all)
     if not line_all:
-        chart.plots[0].gap_width, chart.plots[0].overlap = 55, 0
+        chart.plots[0].gap_width, chart.plots[0].overlap = 55, 100 if tile.style == "stack" else 0
     if tile.kind == "ranked":
         chart.category_axis.reverse_order = True
         for s in chart.plots[0].series:

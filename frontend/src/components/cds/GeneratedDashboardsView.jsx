@@ -22,7 +22,7 @@ import {
   filterRowsByLinkedSelections,
 } from '../../utils/linkedAnalysisManager';
 import {
-  MONTHS, buildChartView, buildKpiView, growth, monthOf, monthRangeLabel, growthPath, resolvePeriodFields, splitCurrentPrior, timeGrain, visibleDimensions,
+  MONTHS, buildChartView, buildKpiView, growth, monthOf, monthRangeLabel, growthPath, inPeriod, resolvePeriodFields, splitCurrentPrior, timeGrain, visibleDimensions,
 } from '../../utils/dashboardViewModel';
 import { scaleOption } from '../../utils/chartScale';
 import { useDashboardScale } from '../../utils/dashboardScale';
@@ -45,7 +45,7 @@ import {
   formatAxisOrTooltipValue,
 } from '../sac/sacChartOptions';
 import {
-  CY_COLOR, DONUT_COLORS, buildColumnComparison, buildMeasureCombo, buildRankedComparison, buildShareDonut, buildTrendComparison,
+  CY_COLOR, DONUT_COLORS, buildColumnComparison, buildMeasureCombo, sameUnit, buildRankedComparison, buildShareDonut, buildTrendComparison,
   fitsUnderColumns, legendFor, stableColors,
 } from '../sac/comparisonChartOptions';
 import DashboardHeader from '../sac/DashboardHeader';
@@ -58,7 +58,7 @@ import ChartCard from '../sac/ChartCard';
 import AnalyticalTable from '../sac/AnalyticalTable';
 import BlueprintViewer from './BlueprintViewer';
 import KPIEditorDrawer from './KPIEditorDrawer';
-import ReactECharts from 'echarts-for-react';
+import EChart from '../sac/EChart';
 
 const isPicked = (val) => (Array.isArray(val) ? val.length > 0 : Boolean(val) && val !== 'ALL');
 
@@ -223,17 +223,18 @@ const GeneratedDashboardsView = ({
             .filter((v) => v !== ''),
         ),
       ).sort();
+      const yearMonths = !merged.derivedGranularity && opts.length > 0 && opts.every((o) => /^(19|20)\d{2}-?(0[1-9]|1[0-2])$/.test(o));
       return {
         ...merged,
         id: merged.filter_id,
         label: merged.displayLabel,
         field,
         options: opts,
-        grain: merged.derivedGranularity || (/^\d{1,3}$/.test(opts[0] || '') || timeGrain(field, opts[0]) === 'year' ? timeGrain(field, opts[0]) : null),
+        grain: yearMonths ? 'year_month' : merged.derivedGranularity || (/^\d{1,3}$/.test(opts[0] || '') || timeGrain(field, opts[0]) === 'year' ? timeGrain(field, opts[0]) : null),
       };
     });
     // Year and month lead the filter bar, because they drive the CY vs PY comparison.
-    const order = (f) => (f.grain === 'year' ? 0 : f.grain === 'month' ? 1 : 2);
+    const order = (f) => (f.grain === 'year' ? 0 : /month/.test(f.grain || '') ? 1 : 2);
     return defs.sort((a, b) => order(a) - order(b));
   }, [activeDash, localFilterOverridesByDash, allPrimaryRows, lineageMode]); // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -245,6 +246,16 @@ const GeneratedDashboardsView = ({
   const pickedYears = [
     ...Array.from(yearFilterIds).flatMap((id) => (isPicked(activeFilters[id]) ? [activeFilters[id]].flat() : [])),
     ...Object.entries(linkedSelections).filter(([f]) => timeGrain(f) === 'year').flatMap(([, v]) => v),
+    ...acceptedFilterDefs.flatMap((f) => {
+      const val = activeFilters[f.id];
+      if (f.grain === 'year_month' && isPicked(val)) return [val].flat().map((v) => String(v).slice(0, 4));
+      if (f.controlType === 'date_range' && (val?.start || val?.end)) {
+        const from = Number(String(val.start || '1990').slice(0, 4));
+        const to = Number(String(val.end || new Date().getFullYear() + 1).slice(0, 4));
+        return Array.from({ length: Math.max(0, to - from + 1) }, (_, i) => String(from + i));
+      }
+      return [];
+    }),
   ];
 
   const applyAcceptedFiltersToRows = (rows, modelId) => {
@@ -268,12 +279,13 @@ const GeneratedDashboardsView = ({
         if (!hasField) return true;
 
         if (flt.controlType === 'date_range' && typeof val === 'object') {
-          const cellDigits = String(row?.[flt.field] ?? '').replace(/\D/g, '').slice(0, 8);
           const sDigits = String(val.start || '').replace(/\D/g, '');
           const eDigits = String(val.end || '').replace(/\D/g, '');
-          if (sDigits && cellDigits < sDigits) return false;
-          if (eDigits && cellDigits > eDigits) return false;
-          return true;
+          return inPeriod(row?.[flt.field], (d) => (!sDigits || d >= sDigits.slice(0, d.length)) && (!eDigits || d <= eDigits.slice(0, d.length)));
+        }
+        if (flt.grain === 'year_month') {
+          const picked = [val].flat().map((v) => String(v).replace(/\D/g, ''));
+          return inPeriod(row?.[flt.field], (d) => picked.includes(d.slice(0, 6)));
         }
 
         const cellVal = extractGranularVal(row?.[flt.field], flt.derivedGranularity);
@@ -756,7 +768,7 @@ const GeneratedDashboardsView = ({
 
     let kind = 'other';
     if (type === 'table') kind = 'table';
-    else if (secMeas && /combination/.test(type)) kind = 'combo';
+    else if (secMeas && !['scatterplot', 'bubble', 'heat_map', 'bullet', 'waterfall'].includes(type)) kind = 'combo';
     else if (['line', 'area', 'time_series', 'combination_column_line'].includes(type) && view.grain) kind = 'trend';
     else if (['donut', 'pie'].includes(type)) {
       // Shares need non-negative parts, so returns that push a slice below zero are drawn as bars.
@@ -777,13 +789,20 @@ const GeneratedDashboardsView = ({
         fmt: resolveMeasureFormatSpec(secMeas, fields[secMeas], ch, currencyCode),
       };
     }
+    // SAP delivered only zeros here: say so instead of drawing an empty axis.
+    const drawn = [...(view?.current || []), ...(view?.prior || []), ...(second?.values || [])];
+    if (kind !== 'table' && drawn.length && drawn.every((v) => !v)) {
+      return { ...base, kind: 'empty', message: `${measLabel} is zero in all ${lineageMode === 'actual' ? 'SAP ' : ''}records shown` };
+    }
+    // How a second measure is drawn: as a line, as columns beside the first, or stacked on it.
+    const pair = type === 'stacked_bar_column' ? 'stack' : /combination|line|area/.test(type) || !sameUnit(fmt, second?.fmt) ? 'line' : 'side';
     const style = type === 'line' || type === 'area' ? 'line' : type === 'bar_column' ? 'column' : 'column_line';
 
     // The header already names the dashboard currency.
     const unit = fmt.kind === 'currency' ? (currencyCode === currency ? '' : currencyCode) : fmt.kind === 'percent' ? '%' : fmt.unit || '';
     const cutNote = view && view.total > view.shown ? `${ov.rankMode === 'bottom5' ? 'Bottom' : 'Top'} ${view.shown} of ${view.total}` : '';
     return {
-      ...base, kind, type, style, view, fmt, measLabel, growthOptions, secMeas, second, aggregateBy,
+      ...base, kind, type, style, pair, view, fmt, measLabel, growthOptions, secMeas, second, aggregateBy,
       note: [kind === 'donut' ? `Share of total, ${split.cyLabel}` : '', unit, cutNote].filter(Boolean).join(' · '),
     };
   };
@@ -872,6 +891,7 @@ const GeneratedDashboardsView = ({
       const { view, fmt, type, style, second } = model;
       const opts = {
         cyLabel: split.cyLabel, pyLabel: split.pyLabel, fmt, currency: mCrcy, color: chartColor, style, area: type === 'area',
+        pair: model.pair,
         name: model.measLabel, secondName: second?.name, second: second?.values, secondFmt: second?.fmt,
         wide: defaultColSpan >= 5,
       };
@@ -898,11 +918,8 @@ const GeneratedDashboardsView = ({
         <ChartCard key={cw.widget_id} {...cardProps} sacType={model.type}>
           <div className="sac-donut-split">
             <div className="sac-donut-plot">
-              <ReactECharts
+              <EChart
                 option={scaleOption(buildShareDonut(slices, formatAxisOrTooltipValue(total, fmt, { includeSymbol: false }), fmt, mCrcy), scale)}
-                notMerge={true}
-                style={{ height: '100%', width: '100%' }}
-                opts={{ renderer: 'svg' }}
                 onEvents={{ click: (p) => toggleLinkedCategory(dim, slices[p?.dataIndex]?.raw) }}
               />
             </div>
@@ -1068,6 +1085,7 @@ const GeneratedDashboardsView = ({
     const effectiveChartType = rawChartType;
 
     let option;
+    let legend = null;
     if (effectiveChartType === 'heat_map') {
       const dim2 = ch.dimensions?.[1];
       if (dim && dim2) {
@@ -1111,10 +1129,10 @@ const GeneratedDashboardsView = ({
       // Without a target measure the reference is the prior year, never an invented target.
       const priorByKey = groupRowsBy(split.prior, dim);
       const targetVals = effectiveSecMeas ? vals2 : rawLabels.map((k) => (priorByKey.has(k) ? Number((aggFn(priorByKey.get(k), meas) ?? 0).toFixed(2)) : null));
+      legend = [{ name: measLabel, color: chartColor }, { name: secMeasLabel || split.pyLabel, color: '#DCE8F5' }];
       option = {
         tooltip: { trigger: 'axis', axisPointer: { type: 'shadow' } },
-        legend: { top: 0, right: 4, textStyle: { fontSize: 10, color: '#475569' } },
-        grid: { left: 10, right: 16, top: 24, bottom: 10, containLabel: true },
+        grid: { left: 10, right: 16, top: 8, bottom: 4, containLabel: true },
         xAxis: { type: 'value', axisLabel: { fontSize: 10, color: '#64748B', formatter: (v) => fmtCompactCurrency(v, mCrcy) } },
         yAxis: { type: 'category', data: labels, inverse: true, axisLabel: { fontSize: 10, color: '#334155' } },
         series: [
@@ -1144,18 +1162,6 @@ const GeneratedDashboardsView = ({
         [...labels.slice(0, 6).map((l, i) => ({ label: l, value: vals1[i], type: 'plus' })), { label: 'Total', value: total, type: 'total' }],
         { currency: mCrcy },
       );
-    } else if (effectiveChartType === 'stacked_bar_column' && effectiveSecMeas) {
-      option = buildColumnOption(
-        labels,
-        [
-          { name: measLabel, data: vals1, color: chartColor },
-          { name: secMeasLabel || effectiveSecMeas, data: vals2, color: '#66A9DF' },
-        ],
-        { currency: mCrcy },
-      );
-      if (option?.series) {
-        option.series.forEach((s) => { s.stack = 'total'; });
-      }
     } else {
       const colSeries = [{ name: measLabel, data: vals1, color: chartColor }];
       if (effectiveSecMeas) {
@@ -1169,7 +1175,8 @@ const GeneratedDashboardsView = ({
         key={cw.widget_id}
         {...cardProps}
         sacType={effectiveChartType}
-        option={option}
+        option={scaleOption(option, scale)}
+        legend={legend}
         onChartClick={canCrossFilter ? (p) => toggleLinkedCategory(dim, [rawLabels[p?.dataIndex]].filter(Boolean)) : null}
       />
     );
@@ -1261,9 +1268,10 @@ const GeneratedDashboardsView = ({
     if (flt.grain === 'year' && primarySplit.cyYear) {
       return primarySplit.prior.length ? `${primarySplit.cyYear} vs ${primarySplit.cyYear - 1}` : String(primarySplit.cyYear);
     }
+    if (flt.grain === 'year_month' && primarySplit.cyYear) return `${monthRangeLabel(primarySplit, primarySplit.fields)} ${primarySplit.cyYear}`;
     return flt.grain === 'month' ? monthRangeLabel(primarySplit, primarySplit.fields) : 'All';
   };
-  const filterOptionText = (flt, value) => (flt.grain === 'month' && monthOf(value) ? MONTHS[monthOf(value) - 1] : String(value));
+  const filterOptionText = (flt, value) => (flt.grain === 'year_month' ? `${MONTHS[monthOf(value) - 1]} ${String(value).slice(0, 4)}` : flt.grain === 'month' && monthOf(value) ? MONTHS[monthOf(value) - 1] : String(value));
   const filterText = (flt) => {
     const val = activeFilters[flt.id];
     if (flt.controlType === 'date_range') return val?.start || val?.end ? `${val.start || '…'} to ${val.end || '…'}` : 'All';
@@ -1324,6 +1332,7 @@ const GeneratedDashboardsView = ({
         return {
           ...out,
           kind: 'combo',
+          style: m.pair === 'line' ? 'column_line' : m.pair,
           categories: m.view.labels,
           series: [
             { name: m.measLabel, values: m.view.current },
@@ -1335,7 +1344,7 @@ const GeneratedDashboardsView = ({
       const payload = {
         title: activeDash.name,
         currency,
-        filters: defs.map((f) => ({ label: f.displayLabel || f.label, value: filterText(f), highlighted: ['year', 'month'].includes(f.grain) })),
+        filters: defs.map((f) => ({ label: f.displayLabel || f.label, value: filterText(f), highlighted: ['year', 'month', 'year_month'].includes(f.grain) })),
         kpis: (activeDash.kpi_widgets || []).slice(0, 7).map((kw) => {
           const m = buildKpiModel(kw);
           return { title: m.name, value: m.formatted, unit: m.unit, prior: m.priorText, growth: m.change.label, status: m.change.status };
@@ -1518,7 +1527,7 @@ const GeneratedDashboardsView = ({
                     const unavailableHint = evalResult.status === 'unverified'
                       ? evalResult.reason
                       : (evalResult.status === 'zero_denominator'
-                        ? 'Division by zero in calculation'
+                        ? 'The base amount is zero in these records'
                         : (evalResult.status === 'invalid' ? 'Invalid measure definition' : 'Measure unavailable'));
 
                     return (

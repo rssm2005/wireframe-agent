@@ -158,9 +158,15 @@ export function buildTrendComparison(view, { cyLabel, pyLabel, fmt, currency, st
   };
 }
 
-/** Two measures of the current year: columns for the first, a line for the second. */
-export function buildMeasureCombo(view, { name, secondName, second, fmt, secondFmt, currency, color = CY_COLOR, wide = false }) {
-  const sameScale = fmt.kind === secondFmt.kind && (fmt.unit || '') === (secondFmt.unit || '');
+/** True when both measures can share one axis. */
+export const sameUnit = (a, b) => a?.kind === b?.kind && (a?.unit || '') === (b?.unit || '');
+
+/** Two measures of the current year. pair: 'line' = columns and a line | 'side' = two columns | 'stack'. */
+export function buildMeasureCombo(view, { name, secondName, second, fmt, secondFmt, currency, color = CY_COLOR, wide = false, pair = 'line' }) {
+  const sameScale = sameUnit(fmt, secondFmt);
+  const columns = sameScale && pair !== 'line';
+  const stack = columns && pair === 'stack' ? { stack: 'total' } : {};
+  const half = columns && pair === 'side' && view.labels.length > 6 ? { barWidth: COLUMN / 2 } : {};
   const names = view.grain ? timeAxis(view.labels) : categoryAxis(view.labels, { formatter: (v) => wrapLabel(v, columnChars(view.labels.length, wide)), lineHeight: 14 });
   return {
     tooltip: tooltip(view, { [name]: fmt, [secondName]: secondFmt }, currency),
@@ -168,8 +174,8 @@ export function buildMeasureCombo(view, { name, secondName, second, fmt, secondF
     xAxis: names,
     yAxis: sameScale ? valueAxis(fmt) : [valueAxis(fmt), valueAxis(secondFmt, { splitLine: { show: false } })],
     series: [
-      bar(name, view.current, color),
-      line(secondName, second, SECOND_COLOR, sameScale ? {} : { yAxisIndex: 1 }),
+      bar(name, view.current, color, { ...stack, ...half }),
+      columns ? bar(secondName, second, SECOND_COLOR, { ...stack, ...half }) : line(secondName, second, SECOND_COLOR, sameScale ? {} : { yAxisIndex: 1 }),
     ],
   };
 }
@@ -260,8 +266,8 @@ export function buildShareDonut(slices, totalText, fmt, currency = '') {
 }
 
 /** Legend entries shown in the card header, in reading order. */
-export function legendFor(kind, view, { cyLabel, pyLabel, style, name, secondName, color = CY_COLOR }) {
-  if (kind === 'combo') return [{ name, color }, { name: secondName, color: SECOND_COLOR, line: true }];
+export function legendFor(kind, view, { cyLabel, pyLabel, style, name, secondName, color = CY_COLOR, pair = 'line', fmt, secondFmt }) {
+  if (kind === 'combo') return [{ name, color }, { name: secondName, color: SECOND_COLOR, line: pair === 'line' || !sameUnit(fmt, secondFmt) }];
   const current = { name: cyLabel, color, line: kind === 'trend' && style === 'line' };
   if (!view.hasPrior) return [current];
   const asLine = kind === 'trend' && style !== 'column';

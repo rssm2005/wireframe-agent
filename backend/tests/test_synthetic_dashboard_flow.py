@@ -302,3 +302,26 @@ def test_earlier_year_gives_the_prior_year_something_to_compare_with(rows, model
 def test_one_year_back(value, expected):
     from agents.synthetic_data import _one_year_back
     assert _one_year_back(value) == expected
+
+
+def test_measures_of_other_record_types_are_not_left_at_zero():
+    """A view that unions open items and collections still shows data for both."""
+    raw = [RawFieldMetadata(technical_name=d, label=d, data_type="string", edm_type="Edm.String", annotations={}) for d in ("YearMonth", "DaysLateBand")]
+    raw += [
+        RawFieldMetadata(technical_name=m, label=m, data_type="decimal", edm_type="Edm.Decimal", aggregation="SUM",
+                         annotations={"sap:aggregation-role": "measure"})
+        for m in ("OpenARAmount", "CollectionsAmount", "CollectionTargetAmount", "CollectionVarianceAmount")
+    ]
+    meta = _model()
+    meta.fields = raw
+    model = classify_model(meta)
+    actual = [
+        {"YearMonth": f"2026{i % 12 + 1:02d}", "DaysLateBand": "B0", "OpenARAmount": 0 if i % 3 == 2 else 1000 + i,
+         "CollectionsAmount": 800 if i % 3 == 2 else 0, "CollectionTargetAmount": 1000 if i % 3 == 2 else 0,
+         "CollectionVarianceAmount": -200 if i % 3 == 2 else 0}
+        for i in range(20)
+    ]
+    rows = SyntheticBusinessDataGenerator().generate_from_actual(actual, model, count=80)
+    assert all(r["OpenARAmount"] and r["CollectionsAmount"] and r["CollectionTargetAmount"] for r in rows)
+    assert all(abs(r["CollectionVarianceAmount"] - (r["CollectionsAmount"] - r["CollectionTargetAmount"])) < 0.02 for r in rows)
+    assert {r["DaysLateBand"] for r in rows} <= {"B0", "B1", "B2", "B3"}

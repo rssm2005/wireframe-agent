@@ -2712,7 +2712,6 @@
   padding: 8px 14px 9px;
 }
 .sac-shell .sac-kpi-card:hover:not(.tone-unavailable) { transform: none; border-color: #C5D5E6; border-top-color: var(--sac-blue); }
-.sac-shell .sac-kpi-card.tone-unavailable { border-top-color: #CBD5E1; }
 .sac-shell .sac-kpi-title { font-size: 0.75rem; font-weight: 600; color: var(--sac-muted); -webkit-line-clamp: 2; }
 .sac-shell .sac-kpi-value { font-size: clamp(1.25rem, 1.7vw, 1.65rem); font-weight: 700; color: #0F2747; letter-spacing: -0.02em; overflow: visible; }
 .sac-shell .sac-kpi-value.muted { font-size: 0.86rem; color: var(--sac-muted); }

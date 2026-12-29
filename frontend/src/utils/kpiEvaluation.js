@@ -257,7 +257,7 @@ export function evaluateKpiWithStatus(rows, kpi, fieldMeta = null) {
     const explicitlyDocumentedAvg = (
       (kpiAggDoc === 'AVG' && !isDso)
       || (metaAggDoc === 'AVG' && !isDso)
-      || (isDso && kpiAggDoc === 'AVG' && kpi.aggregation_verified === true)
+      || (isDso && kpiAggDoc === 'AVG' && (kpi.aggregation_verified === true || declaresAverage(fieldMeta)))
     );
     if (explicitlyDocumentedAvg) {
       return {
@@ -294,6 +294,12 @@ export function evalKpiValue(rows, kpi, fieldMeta = null) {
   return evaluateKpiWithStatus(rows, kpi, fieldMeta).value;
 }
 
+/** True when the CDS view itself says the field is averaged, as opposed to a guess from its name. */
+export function declaresAverage(fieldMeta) {
+  const a = fieldMeta?.annotations || {};
+  return /^#?AVG$/i.test(String(a['Aggregation.default'] || a.DefaultAggregation || '').trim());
+}
+
 /**
  * Determine metadata-grounded aggregation mode for a chart series (primary or secondary).
  * Never silently sums non-additive fields or blindly averages unverified ratios/DSO.
@@ -313,7 +319,7 @@ export function resolveChartSeriesAggregation(fieldName, fieldMeta = null, chart
     if (metaAgg === 'AVG' && !isDso) {
       return { mode: 'AVG', reason: 'Metadata specifies AVG aggregation' };
     }
-    if (isDso && metaAgg === 'AVG' && fieldMeta?.aggregation_verified === true) {
+    if (isDso && metaAgg === 'AVG' && (fieldMeta?.aggregation_verified === true || declaresAverage(fieldMeta))) {
       return { mode: 'AVG', reason: 'Verified DSO AVG semantics' };
     }
     if (chartAgg === 'AVG' && !isDso && chartMeta?.validation_status !== 'unverified') {

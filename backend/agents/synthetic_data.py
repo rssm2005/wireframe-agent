@@ -210,6 +210,7 @@ class SyntheticBusinessDataGenerator:
         values = _MeasureModel(measures, templates, rng)
         # Cancelled or empty documents carry no value and would only add blank bars.
         templates = [t for t in templates if not values.main or to_number(t.get(values.main))] or templates
+        values.fill = {n for n in values.names if not any(to_number(t.get(n)) for t in templates)}
         dim_builder = self._dimension_builder(dims, time_fields, templates, samples, rng)
 
         pair_count = (count + 1) // 2
@@ -396,6 +397,8 @@ class SyntheticBusinessDataGenerator:
             return int(out) if isinstance(value, int) else out
         if len(text) == 1 and text.isalpha():
             return chr((ord(text.upper()) - 65 + k) % 26 + 65)
+        if m := re.fullmatch(r"([A-Za-z]{1,3}[-_]?)(\d{1,4})", text):
+            return f"{m.group(1)}{str(int(m.group(2)) + k).zfill(len(m.group(2)))}"
         return f"{label} {k + 1}"
 
     @staticmethod
@@ -429,6 +432,8 @@ class _MeasureModel:
 
     # Typical share of the main monetary measure, for measures SAP returned as all zero or empty.
     _SHARES = (
+        (r"(?=.*(?:collect|receipt|paid|payment))(?=.*(?:target|plan|budget))", 0.55),
+        (r"on.?time", 0.4), (r"collect|receipt|paid|payment", 0.5),
         (r"gross(?!margin|profit)", 1.12), (r"tax", 0.12), (r"cost|cogs", 0.63), (r"margin|profit", 0.37),
         (r"discount|rebate", 0.06), (r"freight", 0.03), (r"return|credit", 0.02), (r"target|plan|budget", 1.05),
         (r"open|overdue", 0.22), (r"net|sales|revenue|amount|value", 1.0),
@@ -440,6 +445,9 @@ class _MeasureModel:
         self.integer: Dict[str, bool] = {}
         self.typical: Dict[str, float] = {}
         self.sign: Dict[str, int] = {}
+        # Measures that are zero on every record used as a template. Views that mix record types
+        # (open items, collections) leave a measure at zero on the other types.
+        self.fill: set = set()
         observed: Dict[str, List[float]] = {}
         for m in measures:
             name = m.technical_name
@@ -469,7 +477,22 @@ class _MeasureModel:
             if self.net and self.cost and self.margin
             and None not in (n := to_number(r.get(self.net)), c := to_number(r.get(self.cost)), g := to_number(r.get(self.margin)))
         ]
+        self.differences = self._find_differences(templates, amounts)
         self.margin_is_net_less_cost = (sum(checks) > len(checks) / 2) if checks else bool(self.margin and self.net and self.cost)
+
+    def _find_differences(self, templates: List[Dict[str, Any]], amounts: List[str]) -> Dict[str, Tuple[str, str]]:
+        """Variance measures that are one amount minus another in the actual records."""
+        out: Dict[str, Tuple[str, str]] = {}
+        for name in (n for n in amounts if re.search(r"variance|difference|deviation", n, re.I)):
+            others = [n for n in amounts if n != name and not re.search(r"variance|difference|deviation", n, re.I)]
+            for a, b in ((a, b) for a in others for b in others if a != b):
+                triples = [(to_number(r.get(name)) or 0.0, to_number(r.get(a)) or 0.0, to_number(r.get(b)) or 0.0) for r in templates]
+                used = [t for t in triples if t[1] and t[2]]
+                if used and all(abs(v - (x - y)) <= 0.01 * max(1.0, abs(x), abs(y)) for v, x, y in triples):
+                    out[name] = (a, b)
+                    self.sign[name] = 1
+                    break
+        return out
 
     @staticmethod
     def _kind_of(m: ClassifiedField) -> str:
@@ -491,6 +514,8 @@ class _MeasureModel:
         """Magnitude of one measure in the template, or a typical value when SAP has none."""
         v = to_number(template.get(name))
         if self.typical[name]:
+            if name in self.fill:
+                return self.typical[name] * self.rng.uniform(0.7, 1.3)
             return abs(v) if v is not None else self.typical[name]
         kind = self.kind[name]
         if kind == "quantity":
@@ -543,6 +568,8 @@ class _MeasureModel:
             out[name] = x
         if self.margin and self.margin_is_net_less_cost:
             out[self.margin] = out[self.net] - out[self.cost]
+        for name, (a, b) in self.differences.items():
+            out[name] = out[a] * self.sign[a] - out[b] * self.sign[b]
         if self.margin_pct and self.net and out.get(self.net):
             gross_margin = out[self.margin] if self.margin else (out[self.net] - out[self.cost] if self.cost else None)
             if gross_margin is not None:

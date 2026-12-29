@@ -107,6 +107,18 @@ export function splitCurrentPrior(rows = [], periodFields = {}, years = []) {
   };
 }
 
+/** The same period one year later: 202512 -> 202612, 20250131 -> 20260131. */
+const nextYear = (digits) => `${Number(digits.slice(0, 4)) + 1}${digits.slice(4)}`;
+
+/**
+ * True when a period value is picked, or when it is the prior year's twin of a picked one.
+ * Without the twin, picking "Dec 2026" would remove Dec 2025 and with it the growth.
+ */
+export function inPeriod(raw, isPickedPeriod) {
+  const digits = text(raw).replace(/\D/g, '').slice(0, 8);
+  return digits.length >= 6 && (isPickedPeriod(digits) || isPickedPeriod(nextYear(digits)));
+}
+
 /** Growth of `current` over `prior` with the label, sign and colour used everywhere. */
 export function growth(name, current, prior, options = {}) {
   const curNum = current === null || current === undefined || current === '' ? null : Number(current);
