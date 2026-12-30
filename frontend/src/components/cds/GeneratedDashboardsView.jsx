@@ -13,7 +13,6 @@ import {
   detectCurrency,
   fmtCompactCurrency,
   fmtNumber,
-  SAC_THEME,
 } from '../../utils/sacDashboardMapper';
 import {
   clearLinkedField,
@@ -26,6 +25,8 @@ import {
 import { scaleOption } from '../../utils/chartScale';
 import { useDashboardScale } from '../../utils/dashboardScale';
 import { groupAnalyticalChartsByStoryLayer, supportingColumns } from '../../utils/chartLayoutContract';
+import { CHART_TYPES, chartTypeHint, chartTypeLabel, completeChart, titleForFields } from '../../utils/chartTypes';
+import { heatRamp, paletteFrom, withDataLabels } from '../../utils/chartLook';
 import {
   evaluateKpiWithStatus,
   evalKpiValue,
@@ -41,7 +42,7 @@ import {
   formatAxisOrTooltipValue,
 } from '../sac/sacChartOptions';
 import {
-  CY_COLOR, DONUT_COLORS, buildColumnComparison, buildMeasureCombo, sameUnit, buildRankedComparison, buildShareDonut, buildTrendComparison,
+  CY_COLOR, buildColumnComparison, buildMeasureCombo, sameUnit, buildRankedComparison, buildShareDonut, buildTrendComparison,
   fitsUnderColumns, legendFor, stableColors,
 } from '../sac/comparisonChartOptions';
 import {
@@ -70,6 +71,24 @@ const sampleRowsOf = (an) => {
 
 /** Added charts that saving has not already made part of the dashboard. */
 const notYetIn = (widgets = [], added = []) => added.filter((a) => !widgets.some((w) => w.widget_id === a.widget_id));
+
+/** Charts in the order chosen in Edit Mode; the first positions make up the top row. */
+const inChosenOrder = (widgets, order) => {
+  if (!order?.length) return widgets;
+  const sorted = [
+    ...order.map((id) => widgets.find((w) => w.widget_id === id)).filter(Boolean),
+    ...widgets.filter((w) => !order.includes(w.widget_id)),
+  ];
+  const lead = Math.min(2, widgets.filter((w) => w.chart?.story_layer === 'primary').length);
+  return sorted.map((w, i) => ({ ...w, chart: { ...w.chart, story_layer: i < lead ? 'primary' : 'supporting' } }));
+};
+
+/** A width or height set by the user; 'auto' and nothing mean the standard size. */
+const chosenSize = (...values) => values.find((v) => v === 'auto' || Number(v) > 0) ?? 'auto';
+const sizeOrNull = (...values) => { const v = chosenSize(...values); return v === 'auto' ? null : Number(v); };
+
+/** Look chosen in Edit Mode. Earlier versions stored fixed defaults that were never shown; those are left out. */
+const lookOf = (chart) => (chart?.styleOverrides && !('primarySeriesColor' in chart.styleOverrides) ? chart.styleOverrides : {});
 
 const GeneratedDashboardsView = ({
   generatedDashboards = [],
@@ -113,22 +132,7 @@ const GeneratedDashboardsView = ({
   const [editingDashFilter, setEditingDashFilter] = useState(null);
 
   const addedModelIds = useMemo(() => Object.keys(modelAnalyses), [modelAnalyses]);
-  const CHART_TYPE_CHOICES = [
-    { id: 'bar_column', label: 'Bar / Column' },
-    { id: 'stacked_bar_column', label: 'Stacked Bar / Column' },
-    { id: 'line', label: 'Line' },
-    { id: 'area', label: 'Area' },
-    { id: 'combination_column_line', label: 'Combination Column & Line' },
-    { id: 'donut', label: 'Donut' },
-    { id: 'pie', label: 'Pie' },
-    { id: 'waterfall', label: 'Waterfall' },
-    { id: 'heat_map', label: 'Heat Map' },
-    { id: 'stacked_area', label: 'Stacked Area' },
-    { id: 'scatterplot', label: 'Scatterplot' },
-    { id: 'bullet', label: 'Bullet' },
-    { id: 'table', label: 'Analytical Table' },
-  ];
-  const COLOR_SWATCHES = ['#1769C2', '#16865B', '#D99A32', '#D14352', '#6366F1', '#0D9488', '#0B2545'];
+  const COLOR_SWATCHES = [CY_COLOR, '#16865B', '#D99A32', '#D14352', '#6366F1', '#0D9488', '#0B2545'];
 
   const getAnalysisForModel = (modelId) => {
     if (!modelId) return Object.values(modelAnalyses)[0];
@@ -552,13 +556,7 @@ const GeneratedDashboardsView = ({
           const removed = new Set(removedChartIdsByDash[dId] || []);
           const added = notYetIn(d.chart_widgets, addedChartsByDash[dId]);
           const baseCharts = [...(d.chart_widgets || []).filter((cw) => !removed.has(cw.widget_id)), ...added];
-          const order = chartOrderByDash[dId];
-          const orderedCharts = order
-            ? [
-                ...order.map((wid) => baseCharts.find((cw) => cw.widget_id === wid)).filter(Boolean),
-                ...baseCharts.filter((cw) => !order.includes(cw.widget_id)),
-              ]
-            : baseCharts;
+          const orderedCharts = inChosenOrder(baseCharts, chartOrderByDash[dId]);
           const updatedCharts = orderedCharts.map((cw) => {
             const ov = localChartOverrides[cw.widget_id];
             const sz = chartSizesByDash[dId]?.[cw.widget_id];
@@ -636,29 +634,33 @@ const GeneratedDashboardsView = ({
 
   const openChartEditor = (cw) => {
     if (!isEditMode) return;
-    const ov = localChartOverrides[cw.widget_id] || {};
-    const ch = cw.chart || {};
-    const dId = activeDash?.dashboard_id;
-    const sz = dId ? (chartSizesByDash[dId]?.[cw.widget_id] || {}) : {};
+    const ch = { ...cw.chart, ...localChartOverrides[cw.widget_id] };
+    const sz = chartSizesByDash[activeDash?.dashboard_id]?.[cw.widget_id] || {};
     const curIndex = visibleCharts.findIndex((item) => item.widget_id === cw.widget_id);
-    const count = visibleCharts.length;
-    const defaultSpan = count <= 1 ? 12 : count <= 4 ? 6 : 4;
+    const look = lookOf(ch);
     setEditingChart({
       widget_id: cw.widget_id,
       draft: {
-        title: ov.title ?? ch.title ?? '',
-        source_model_id: ov.source_model_id ?? cw.source_model_id ?? addedModelIds[0] ?? '',
-        chart_type: ov.chart_type ?? ch.chart_type ?? 'bar_column',
-        measure: ov.measure ?? ch.measure ?? '',
-        secondary_measure: ov.secondary_measure ?? ch.secondary_measure ?? '',
-        dimension: (ov.dimensions ?? ch.dimensions ?? [])[0] || '',
-        dimension2: (ov.dimensions ?? ch.dimensions ?? [])[1] || '',
-        aggregation: ov.aggregation ?? ch.aggregation ?? 'SUM',
-        rankMode: ov.rankMode ?? 'all',
-        colSpan: sz.colSpan ?? cw.colSpan ?? defaultSpan,
-        height: sz.height ?? cw.height ?? 260,
+        title: buildChartModel(cw).title || '',
+        source_model_id: ch.source_model_id ?? cw.source_model_id ?? addedModelIds[0] ?? '',
+        chart_type: ch.chart_type ?? 'bar_column',
+        measure: ch.measure ?? '',
+        secondary_measure: ch.secondary_measure ?? '',
+        dimension: ch.dimensions?.[0] || '',
+        dimension2: ch.dimensions?.[1] || '',
+        aggregation: ch.aggregation ?? 'SUM',
+        aggregation_chosen: Boolean(ch.aggregation_chosen),
+        rankMode: ch.rankMode ?? 'all',
+        colSpan: chosenSize(sz.colSpan, cw.colSpan),
+        height: chosenSize(sz.height, cw.height),
         position: curIndex >= 0 ? curIndex + 1 : 1,
-        color: ov.color ?? SAC_THEME.primary,
+        color: ch.color || null,
+        backgroundColor: look.backgroundColor,
+        titleColor: look.titleColor,
+        titleFontSize: look.titleFontSize,
+        borderRadius: look.borderRadius,
+        dataLabelsVisible: look.dataLabelsVisible,
+        legendPosition: look.legendPosition,
       },
     });
   };
@@ -718,21 +720,14 @@ const GeneratedDashboardsView = ({
     const removed = new Set(removedChartIdsByDash[dId] || []);
     const added = notYetIn(activeDash.chart_widgets, addedChartsByDash[dId]);
     const combined = [...(activeDash.chart_widgets || []).filter((cw) => !removed.has(cw.widget_id)), ...added];
-    const order = chartOrderByDash[dId];
-    if (!order || !order.length) {
-      return combined; // already in the order the LLM or the user chose
-    }
-    return [
-      ...order.map((wid) => combined.find((cw) => cw.widget_id === wid)).filter(Boolean),
-      ...combined.filter((cw) => !order.includes(cw.widget_id)),
-    ];
+    return inChosenOrder(combined, chartOrderByDash[dId]);
   })();
 
   /** Everything needed to draw one chart, shared by the screen and the PowerPoint export. */
   const buildChartModel = (cw, slot = 'supporting') => {
     const ov = localChartOverrides[cw.widget_id] || {};
     const ch = { ...cw.chart, ...ov };
-    const sourceId = ov.source_model_id || cw.source_model_id;
+    const sourceId = ch.source_model_id || cw.source_model_id;
     const mAn = getAnalysisForModel(sourceId);
     const split = splitForModel(sourceId);
     const rows = split.current;
@@ -763,6 +758,12 @@ const GeneratedDashboardsView = ({
       if (mode === 'UNVERIFIED') return null;
       if (mode === 'FORMULA') return (b) => evaluateFormula(b, formula);
       if (mode === 'AVG') return (b) => avgField(b, field);
+      if (mode === 'MIN' || mode === 'MAX') {
+        return (b) => {
+          const values = b.map((x) => Number(x?.[field])).filter(Number.isFinite);
+          return values.length ? Math[mode.toLowerCase()](...values) : null;
+        };
+      }
       if (mode === 'COUNT') return (b) => b.length;
       if (mode === 'COUNT_DISTINCT') return (b) => countDistinct(b, field);
       return (b) => sumField(b, field);
@@ -788,7 +789,7 @@ const GeneratedDashboardsView = ({
     const measLabel = nameOf(meas);
     const growthOptions = { isPercentMetric: fmt.kind === 'percent' };
     const view = aggregate && buildChartView({
-      split, dimension: dim, aggregate, name: measLabel, growthOptions, rank: ov.rankMode || 'all', limit: ['scatterplot', 'bubble'].includes(type) ? 12 : 5,
+      split, dimension: dim, aggregate, name: measLabel, growthOptions, rank: ch.rankMode || 'all', limit: ['scatterplot', 'bubble'].includes(type) ? 12 : 5,
     });
 
     // Without what it needs (a second dimension or measure, totals), a chart falls back to bars or a trend.
@@ -822,7 +823,7 @@ const GeneratedDashboardsView = ({
     } else if (kind === 'stacked') {
       extra = buildStackView({ ...shape, dimension: dim, stackBy: dim2, limit: 6, parts: wide ? 5 : 3 });
       const names = extra.series.map((x) => x.name);
-      const colors = stableColors(names, donutOrder({ mAn, dim: dim2, meas, split, aggregateBy }), DONUT_COLORS);
+      const colors = stableColors(names, donutOrder({ mAn, dim: dim2, meas, split, aggregateBy }), paletteFrom(ch.color));
       extra.series.forEach((x, i) => { x.color = x.name === 'Other' ? '#A9B8CB' : colors[i]; });
       if (extra.series.some((x) => x.values.some((v) => v < 0))) kind = plainKind();
     }
@@ -857,10 +858,10 @@ const GeneratedDashboardsView = ({
       bullet: '% of target',
       scatter: split.cyLabel,
     }[kind] || '';
-    const cutNote = kind !== 'waterfall' && view && view.total > view.shown ? `${ov.rankMode === 'bottom5' ? 'Bottom' : 'Top'} ${view.shown} of ${view.total}` : '';
+    const cutNote = kind !== 'waterfall' && view && view.total > view.shown ? `${ch.rankMode === 'bottom5' ? 'Bottom' : 'Top'} ${view.shown} of ${view.total}` : '';
     return {
       ...base, kind, type, style, pair, view, extra, fmt, measLabel, growthOptions, secMeas, second, aggregateBy,
-      note: [shownNote, kind === 'bullet' ? '' : unit, kind === 'heatmap' ? '' : cutNote].filter(Boolean).join(' · '),
+      note: [{ AVG: 'Average per record', MIN: 'Lowest record', MAX: 'Highest record' }[ch.aggregation_chosen && spec.mode], shownNote, kind === 'bullet' ? '' : unit, kind === 'heatmap' ? '' : cutNote].filter(Boolean).join(' · '),
     };
   };
 
@@ -887,19 +888,20 @@ const GeneratedDashboardsView = ({
       slices = [...slices.slice(0, 5), { name: `Other (${rest.length})`, value: add('value'), raw: rest.flatMap((r) => r.raw), growth: other.growth }];
     }
     const total = slices.reduce((a, x) => a + x.value, 0);
-    const colors = stableColors(slices.map((x) => x.name), donutOrder(model), DONUT_COLORS);
+    const colors = stableColors(slices.map((x) => x.name), donutOrder(model), paletteFrom(ch.color));
     return { total, slices: slices.map((x, i) => ({ ...x, color: colors[i], share: total ? (x.value / total) * 100 : 0 })) };
   };
 
   const renderChartWidget = (cw, defaultColSpan = 6) => {
     const model = buildChartModel(cw, defaultColSpan >= 5 ? 'primary' : 'supporting');
-    const { ov, ch, split, rows, title: displayTitle, currencyCode: mCrcy, dim, meas, fields: fieldMetaMapChart } = model;
-    const chartColor = ov.color || CY_COLOR;
+    const { ch, split, rows, title: displayTitle, currencyCode: mCrcy, dim, meas, fields: fieldMetaMapChart } = model;
+    const chartColor = ch.color || CY_COLOR;
+    const look = lookOf(ch);
     const canCrossFilter = Boolean(dim);
     const sizeCfg = chartSizesByDash[activeDash.dashboard_id]?.[cw.widget_id] || {};
-    const ownHeight = sizeCfg.height ?? cw.height;
+    const ownHeight = sizeOrNull(sizeCfg.height, cw.height);
     const chartHeight = ownHeight ?? (defaultColSpan >= 5 ? 262 : 222);
-    const rankMode = ov.rankMode || 'all';
+    const rankMode = ch.rankMode || 'all';
 
     const pencilBtn = isEditMode ? (
       <button
@@ -930,6 +932,7 @@ const GeneratedDashboardsView = ({
 
     const cardProps = {
       title: displayTitle,
+      look,
       height: chartHeight,
       // Outside edit mode the rows share the free height, so the whole page fits the window.
       fill: !isEditMode && !ownHeight,
@@ -955,7 +958,8 @@ const GeneratedDashboardsView = ({
       const build = {
         ranked: buildRankedComparison, columns: buildColumnComparison, trend: buildTrendComparison, combo: buildMeasureCombo,
       }[model.kind];
-      const option = scaleOption(build(view, opts), scale);
+      const labelFmts = second ? [fmt, second.fmt] : [fmt, fmt];
+      const option = scaleOption(withDataLabels(build(view, opts), look.dataLabelsVisible, labelFmts), scale);
       return (
         <ChartCard
           key={cw.widget_id}
@@ -973,6 +977,7 @@ const GeneratedDashboardsView = ({
       const opts = {
         cyLabel: split.cyLabel, pyLabel: split.pyLabel, fmt, currency: mCrcy, color: chartColor, wide: defaultColSpan >= 5, text: scale.text,
         name: model.measLabel, secondName: second?.name, second: second?.values, secondFmt: second?.fmt, area: model.type === 'stacked_area',
+        colors: heatRamp(ch.color), labels: look.dataLabelsVisible !== false,
         growthOf: (value, prior) => growth(model.measLabel, value, prior, growthOptions),
       };
       const [option, legend, clickDim, raws] = {
@@ -990,7 +995,8 @@ const GeneratedDashboardsView = ({
           {...cardProps}
           sacType={model.type}
           legend={legend}
-          option={scaleOption(option, scale)}
+          minHeight={model.kind === 'heatmap' ? Math.round((model.extra.rows.length * 28 + 26) * scale.text) : undefined}
+          option={scaleOption(model.kind === 'scatter' ? option : withDataLabels(option, look.dataLabelsVisible, [fmt]), scale)}
           onChartClick={canCrossFilter ? (p) => {
             const picked = raws(p);
             if (picked?.length) toggleLinkedCategory(clickDim, picked);
@@ -1007,7 +1013,7 @@ const GeneratedDashboardsView = ({
           <div className="sac-donut-split">
             <div className="sac-donut-plot">
               <EChart
-                option={scaleOption(buildShareDonut(slices, formatAxisOrTooltipValue(total, fmt, { includeSymbol: false }), fmt, mCrcy, model.type === 'pie'), scale)}
+                option={scaleOption(withDataLabels(buildShareDonut(slices, formatAxisOrTooltipValue(total, fmt, { includeSymbol: false }), fmt, mCrcy, model.type === 'pie'), look.dataLabelsVisible), scale)}
                 onEvents={{ click: (p) => toggleLinkedCategory(dim, slices[p?.dataIndex]?.raw) }}
               />
             </div>
@@ -1126,7 +1132,7 @@ const GeneratedDashboardsView = ({
         <AnalyticalTable
           key={cw.widget_id}
           title={displayTitle}
-          height={sizeCfg.height ? chartHeight : 'auto'}
+          height={ownHeight ? chartHeight : 'auto'}
           columns={cols}
           rows={tableRows}
           headerExtra={pencilBtn}
@@ -1219,7 +1225,10 @@ const GeneratedDashboardsView = ({
     return ch.chart_type === 'table' || !fields[meas] || resolveChartSeriesAggregation(meas, fields[meas], ch).mode !== 'UNVERIFIED';
   };
   const layers = groupAnalyticalChartsByStoryLayer(isEditMode ? visibleCharts : visibleCharts.filter(canCalculate), {
-    getChartType: (cw) => localChartOverrides[cw.widget_id]?.chart_type ?? cw.chart?.chart_type ?? '',
+    getChartType: (cw) => {
+      const type = localChartOverrides[cw.widget_id]?.chart_type ?? cw.chart?.chart_type ?? '';
+      return type === 'table' ? '' : type; // the AI never suggests a table, so this one was chosen by the user
+    },
     getStoryLayer: (cw) => localChartOverrides[cw.widget_id]?.story_layer ?? cw.chart?.story_layer ?? null,
   });
   const allCharts = [...layers.primaryCharts, ...layers.supportingCharts];
@@ -1227,6 +1236,11 @@ const GeneratedDashboardsView = ({
   const primaryCharts = oneRow ? [] : layers.primaryCharts;
   const supportingCharts = oneRow ? allCharts : layers.supportingCharts;
   const chartDiag = layers.diagnostics;
+  // Two charts next to each other are as wide as those in the top row and are drawn the same way.
+  const supportSlot = supportingColumns(supportingCharts.length) <= 2 ? 5 : 4;
+  const spanOf = (cw) => sizeOrNull(chartSizesByDash[activeDash.dashboard_id]?.[cw.widget_id]?.colSpan, cw.colSpan);
+  const ownWidths = allCharts.some(spanOf);
+  const standardSpan = (cw) => 12 / (primaryCharts.includes(cw) ? primaryCharts.length : supportingColumns(supportingCharts.length));
 
   /** What each filter chip shows when nothing is picked, as in "Year: 2026 vs 2025". */
   const filterDefaultText = (flt) => {
@@ -1257,7 +1271,7 @@ const GeneratedDashboardsView = ({
     }
     const ranked = [...primaryCharts, ...supportingCharts]
       .map((cw) => buildChartModel(cw, 'primary'))
-      .find((m) => ['ranked', 'columns', 'donut'].includes(m.kind) && !m.ov.rankMode);
+      .find((m) => ['ranked', 'columns', 'donut'].includes(m.kind) && ['all', undefined].includes(m.ch.rankMode));
     if (ranked && ranked.fields[ranked.meas]?.additivity === 'additive') {
       const total = sumField(ranked.split.current, ranked.meas);
       const top = ranked.view.current[0];
@@ -1274,7 +1288,7 @@ const GeneratedDashboardsView = ({
     try {
       const plain = (cw, slot) => {
         const m = buildChartModel(cw, slot);
-        const out = { title: m.title, note: m.note || '', kind: m.kind, message: m.message || '', categories: [], series: [], growth: [] };
+        const out = { title: m.title, note: m.note || '', kind: m.kind, color: m.ch.color || CY_COLOR, message: m.message || '', categories: [], series: [], growth: [] };
         const growthOf = (list) => list.map((g) => ({ label: g.label, status: g.status }));
         if (m.kind === 'donut') {
           const { slices } = donutSlices(m);
@@ -1301,7 +1315,7 @@ const GeneratedDashboardsView = ({
             ...out,
             categories: m.extra.cols,
             series: m.extra.rows.map((name, i) => ({ name, values: m.extra.cells[i].map((c) => c.value) })),
-            cells: m.extra.cells.map((row) => row.map((c) => (c.value === null ? { text: '' } : { text: label(c.value), ...heatStyle(c.value, min, max) }))),
+            cells: m.extra.cells.map((row) => row.map((c) => (c.value === null ? { text: '' } : { text: label(c.value), ...heatStyle(c.value, min, max, heatRamp(m.ch.color)) }))),
           };
         }
         if (m.kind === 'waterfall') {
@@ -1314,7 +1328,7 @@ const GeneratedDashboardsView = ({
               { name: 'From', values: steps.map((x) => (x.kind === 'change' ? x.from : 0)) },
               { name: 'To', values: steps.map((x) => x.to) },
             ],
-            colors: steps.map(bridgeColor),
+            colors: steps.map((x) => bridgeColor(x, m.ch.color || undefined)),
             growth: steps.map((x) => ({ label: bridgeLabel(x, m.fmt), status: '' })),
           };
         }
@@ -1349,7 +1363,7 @@ const GeneratedDashboardsView = ({
           const m = buildKpiModel(kw);
           return { title: m.name, value: m.formatted, unit: m.unit, prior: m.priorText, growth: m.change.label, status: m.change.status };
         }),
-        charts: [...primaryCharts.map((cw) => plain(cw, 'primary')), ...supportingCharts.map((cw) => plain(cw, 'supporting'))],
+        charts: [...primaryCharts.map((cw) => plain(cw, 'primary')), ...supportingCharts.map((cw) => plain(cw, supportSlot > 4 ? 'primary' : 'supporting'))],
         subtitle: primaryAnalysis?.dashboard_profile?.subtitle || '',
         insight: insightText ? `${insightText}.` : '',
         primary_count: primaryCharts.length,
@@ -1381,7 +1395,7 @@ const GeneratedDashboardsView = ({
           modelId={activeModelLabels.join(' + ')}
           isEditMode={isEditMode}
           onToggleEditMode={handleToggleEditMode}
-          onBackToWorkflow={onBackToCompose}
+          onBackToWorkflow={() => (hasUnsavedChanges ? setShowUnsavedModal(true) : onBackToCompose())}
           onSave={onSaveDashboard && handleSaveDashboard}
           onOpenSaved={onOpenSaved}
           onToggleBlueprint={() => setShowBlueprint(true)}
@@ -1597,7 +1611,19 @@ const GeneratedDashboardsView = ({
                         {chartDiag.message}
                       </div>
                     )}
-                    {primaryCharts.length > 0 && (
+                    {ownWidths && (
+                      <div className="sac-chart-grid">
+                        {allCharts.map((cw) => {
+                          const span = spanOf(cw) || standardSpan(cw);
+                          return (
+                            <div key={cw.widget_id} className="sac-dashboard-chart-cell" style={{ '--span': span }}>
+                              {renderChartWidget(cw, span >= 6 ? 6 : 4)}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                    {!ownWidths && primaryCharts.length > 0 && (
                       <div
                         className={`sac-primary-chart-row${primaryCharts.length === 1 ? ' single-chart' : ''}`}
                         data-testid="primary-chart-row"
@@ -1609,7 +1635,7 @@ const GeneratedDashboardsView = ({
                         ))}
                       </div>
                     )}
-                    {supportingCharts.length > 0 && (
+                    {!ownWidths && supportingCharts.length > 0 && (
                       <div
                         className="sac-supporting-chart-row"
                         style={{ '--support-cols': supportingColumns(supportingCharts.length) }}
@@ -1617,7 +1643,7 @@ const GeneratedDashboardsView = ({
                       >
                         {supportingCharts.map((cw) => (
                           <div key={cw.widget_id} className="sac-dashboard-chart-cell">
-                            {renderChartWidget(cw, 4)}
+                            {renderChartWidget(cw, supportSlot)}
                           </div>
                         ))}
                       </div>
@@ -1677,6 +1703,25 @@ const GeneratedDashboardsView = ({
         const srcMeasures = (srcModel?.measures || []).filter((m) => !m.is_hidden && m.calculation?.mode !== 'NONE');
         const srcDims = visibleDimensions(srcModel);
         const updateDraft = (patch) => setEditingChart((prev) => ({ ...prev, draft: { ...prev.draft, ...patch } }));
+        const srcFields = { measures: srcMeasures, dimensions: srcDims, rows: sampleRowsOf(srcAnalysis) };
+        const asChart = (x) => ({ chart_type: x.chart_type, measure: x.measure, secondary_measure: x.secondary_measure || null, dimensions: [...new Set([x.dimension, x.dimension2])].filter(Boolean) });
+        // Fields the type needs are filled in, and the title follows the fields until the user types one.
+        const updateFields = (patch) => {
+          const chosen = asChart({ ...d, ...patch });
+          const next = 'chart_type' in patch ? completeChart(chosen, srcFields) : chosen;
+          const before = asChart(d);
+          const sameFields = next.measure === before.measure && next.dimensions.join() === before.dimensions.join();
+          updateDraft({
+            ...patch,
+            secondary_measure: next.secondary_measure || '',
+            dimension: next.dimensions[0] || '',
+            dimension2: next.dimensions[1] || '',
+            ...(sameFields || d.titleTyped ? {} : { title: titleForFields(next, srcModel) }),
+          });
+        };
+        const typeHint = chartTypeHint(asChart(d), srcFields);
+        // A ratio is always calculated the way the data model says; only totals can be aggregated differently.
+        const additive = ['SUM', undefined].includes(srcMeasures.find((m) => m.technical_name === d.measure)?.calculation?.mode);
 
         return (
           <div
@@ -1751,7 +1796,7 @@ const GeneratedDashboardsView = ({
                       <label style={{ display: 'block', fontSize: '0.75rem', fontWeight: 600, color: '#475569', marginBottom: '4px' }}>Title Color (HEX)</label>
                       <input
                         type="color"
-                        value={d.titleColor || '#1769C2'}
+                        value={d.titleColor || '#0F2747'}
                         onChange={(e) => updateDraft({ titleColor: e.target.value })}
                         style={{ width: '100%', height: '32px', border: '1px solid #CBD5E1', borderRadius: '4px', padding: '2px', cursor: 'pointer' }}
                       />
@@ -1792,22 +1837,28 @@ const GeneratedDashboardsView = ({
                       <select
                         className="demo-search"
                         style={{ width: '100%' }}
-                        value={d.borderRadius ?? 4}
+                        value={d.borderRadius ?? 10}
                         onChange={(e) => updateDraft({ borderRadius: Number(e.target.value) })}
                       >
                         <option value={0}>0px (Square)</option>
-                        <option value={4}>4px (Standard)</option>
-                        <option value={8}>8px (Rounded)</option>
+                        <option value={4}>4px (Slight)</option>
+                        <option value={10}>10px (Standard)</option>
+                        <option value={18}>18px (Round)</option>
                       </select>
                     </div>
-                    <label style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '0.78rem', fontWeight: 600, color: '#20364D', marginTop: '16px', cursor: 'pointer' }}>
-                      <input
-                        type="checkbox"
-                        checked={Boolean(d.dataLabelsVisible)}
-                        onChange={(e) => updateDraft({ dataLabelsVisible: e.target.checked })}
-                      />
-                      Show Data Labels
-                    </label>
+                    <div>
+                      <label style={{ display: 'block', fontSize: '0.75rem', fontWeight: 600, color: '#475569', marginBottom: '4px' }}>Data Labels</label>
+                      <select
+                        className="demo-search"
+                        style={{ width: '100%' }}
+                        value={d.dataLabelsVisible === undefined ? 'auto' : d.dataLabelsVisible ? 'show' : 'hide'}
+                        onChange={(e) => updateDraft({ dataLabelsVisible: { show: true, hide: false }[e.target.value] })}
+                      >
+                        <option value="auto">Automatic</option>
+                        <option value="show">Show</option>
+                        <option value="hide">Hide</option>
+                      </select>
+                    </div>
                   </div>
                   <div>
                     <label style={{ display: 'block', fontSize: '0.75rem', fontWeight: 600, color: '#475569', marginBottom: '6px' }}>Primary Series Color</label>
@@ -1823,14 +1874,14 @@ const GeneratedDashboardsView = ({
                             height: '24px',
                             borderRadius: '50%',
                             background: hex,
-                            border: d.color === hex ? '2px solid #0F172A' : '2px solid transparent',
+                            border: (d.color || CY_COLOR) === hex ? '2px solid #0F172A' : '2px solid transparent',
                             cursor: 'pointer',
                           }}
                         />
                       ))}
                       <input
                         type="color"
-                        value={d.color}
+                        value={d.color || CY_COLOR}
                         onChange={(e) => updateDraft({ color: e.target.value })}
                         title="Custom color"
                         style={{ width: '32px', height: '26px', border: '1px solid #CBD5E1', borderRadius: '4px', padding: 0, cursor: 'pointer' }}
@@ -1849,7 +1900,7 @@ const GeneratedDashboardsView = ({
                     className="demo-search"
                     style={{ width: '100%' }}
                     value={d.title}
-                    onChange={(e) => updateDraft({ title: e.target.value })}
+                    onChange={(e) => updateDraft({ title: e.target.value, titleTyped: true })}
                   />
                 </div>
 
@@ -1886,12 +1937,13 @@ const GeneratedDashboardsView = ({
                       className="demo-search"
                       style={{ width: '100%' }}
                       value={d.chart_type}
-                      onChange={(e) => updateDraft({ chart_type: e.target.value })}
+                      onChange={(e) => updateFields({ chart_type: e.target.value })}
                     >
-                      {CHART_TYPE_CHOICES.map((c) => (
+                      {CHART_TYPES.map((c) => (
                         <option key={c.id} value={c.id}>{c.label}</option>
                       ))}
                     </select>
+                    {typeHint && <div className="sac-rec-hint">{typeHint}</div>}
                   </div>
                 </div>
 
@@ -1902,7 +1954,7 @@ const GeneratedDashboardsView = ({
                       className="demo-search"
                       style={{ width: '100%' }}
                       value={d.measure}
-                      onChange={(e) => updateDraft({ measure: e.target.value })}
+                      onChange={(e) => updateFields({ measure: e.target.value })}
                     >
                       {srcMeasures.map((m) => (
                         <option key={m.technical_name} value={m.technical_name}>{m.label || m.technical_name}</option>
@@ -1916,7 +1968,7 @@ const GeneratedDashboardsView = ({
                       className="demo-search"
                       style={{ width: '100%' }}
                       value={d.secondary_measure}
-                      onChange={(e) => updateDraft({ secondary_measure: e.target.value })}
+                      onChange={(e) => updateFields({ secondary_measure: e.target.value })}
                     >
                       <option value="">None</option>
                       {srcMeasures.map((m) => (
@@ -1933,7 +1985,7 @@ const GeneratedDashboardsView = ({
                       className="demo-search"
                       style={{ width: '100%' }}
                       value={d.dimension}
-                      onChange={(e) => updateDraft({ dimension: e.target.value })}
+                      onChange={(e) => updateFields({ dimension: e.target.value })}
                     >
                       {srcDims.map((x) => (
                         <option key={x.technical_name} value={x.technical_name}>{x.label || x.technical_name}</option>
@@ -1947,7 +1999,7 @@ const GeneratedDashboardsView = ({
                       className="demo-search"
                       style={{ width: '100%' }}
                       value={d.dimension2 || ''}
-                      onChange={(e) => updateDraft({ dimension2: e.target.value })}
+                      onChange={(e) => updateFields({ dimension2: e.target.value })}
                     >
                       <option value="">None</option>
                       {srcDims.map((x) => (
@@ -1962,9 +2014,9 @@ const GeneratedDashboardsView = ({
                       className="demo-search"
                       style={{ width: '100%' }}
                       value={d.aggregation}
-                      onChange={(e) => updateDraft({ aggregation: e.target.value })}
+                      onChange={(e) => updateDraft({ aggregation: e.target.value, aggregation_chosen: true })}
                     >
-                      {['SUM', 'AVG', 'COUNT', 'MIN', 'MAX'].map((a) => (
+                      {(additive ? ['SUM', 'AVG', 'COUNT', 'MIN', 'MAX'] : [...new Set([d.aggregation, 'COUNT'])]).map((a) => (
                         <option key={a} value={a}>{a}</option>
                       ))}
                     </select>
@@ -2007,9 +2059,10 @@ const GeneratedDashboardsView = ({
                     <select
                       className="demo-search"
                       style={{ width: '100%' }}
-                      value={d.colSpan || 6}
-                      onChange={(e) => updateDraft({ colSpan: Number(e.target.value) })}
+                      value={d.colSpan}
+                      onChange={(e) => updateDraft({ colSpan: e.target.value })}
                     >
+                      <option value="auto">Standard</option>
                       <option value={4}>1/3 Width</option>
                       <option value={6}>1/2 Width</option>
                       <option value={8}>2/3 Width</option>
@@ -2022,11 +2075,12 @@ const GeneratedDashboardsView = ({
                     <select
                       className="demo-search"
                       style={{ width: '100%' }}
-                      value={d.height || 260}
-                      onChange={(e) => updateDraft({ height: Number(e.target.value) })}
+                      value={d.height}
+                      onChange={(e) => updateDraft({ height: e.target.value })}
                     >
+                      <option value="auto">Fit to window</option>
                       <option value={220}>Compact (220px)</option>
-                      <option value={260}>Standard (260px)</option>
+                      <option value={260}>Medium (260px)</option>
                       <option value={320}>Tall (320px)</option>
                       <option value={380}>Extra Tall (380px)</option>
                     </select>
@@ -2047,14 +2101,14 @@ const GeneratedDashboardsView = ({
                           height: '24px',
                           borderRadius: '50%',
                           background: hex,
-                          border: d.color === hex ? '2px solid #0F172A' : '2px solid transparent',
+                          border: (d.color || CY_COLOR) === hex ? '2px solid #0F172A' : '2px solid transparent',
                           cursor: 'pointer',
                         }}
                       />
                     ))}
                     <input
                       type="color"
-                      value={d.color}
+                      value={d.color || CY_COLOR}
                       onChange={(e) => updateDraft({ color: e.target.value })}
                       title="Custom color"
                       style={{ width: '32px', height: '26px', border: '1px solid #CBD5E1', borderRadius: '4px', padding: 0, cursor: 'pointer' }}
@@ -2082,11 +2136,9 @@ const GeneratedDashboardsView = ({
                     type="button"
                     className="sac-topn-btn"
                     onClick={() => {
-                      setLocalChartOverrides((prev) => {
-                        const next = { ...prev };
-                        delete next[editingChart.widget_id];
-                        return next;
-                      });
+                      // Also undoes a look that was saved earlier.
+                      setLocalChartOverrides((prev) => ({ ...prev, [editingChart.widget_id]: { color: null, styleOverrides: {}, rankMode: 'all' } }));
+                      handleResizeChart(editingChart.widget_id, { colSpan: 'auto', height: 'auto' });
                       setEditingChart(null);
                     }}
                   >
@@ -2105,31 +2157,32 @@ const GeneratedDashboardsView = ({
                         ...prev,
                         [editingChart.widget_id]: {
                           title: d.title,
+                          businessTitle: d.title,
                           source_model_id: d.source_model_id,
                           chart_type: d.chart_type,
                           measure: d.measure,
                           secondary_measure: d.secondary_measure || null,
                           dimensions: [...new Set([d.dimension, d.dimension2])].filter(Boolean),
                           aggregation: d.aggregation,
+                          aggregation_chosen: d.aggregation_chosen,
                           rankMode: d.rankMode || 'all',
                           color: d.color,
                           legend_position: d.legendPosition || 'top',
                           legend_visible: d.legendPosition !== 'none',
                           styleOverrides: {
-                            backgroundColor: d.backgroundColor || '#FFFFFF',
-                            titleColor: d.titleColor || '#1769C2',
-                            titleFontSize: Number(d.titleFontSize || 14),
-                            borderRadius: Number(d.borderRadius ?? 4),
-                            dataLabelsVisible: Boolean(d.dataLabelsVisible),
-                            legendPosition: d.legendPosition || 'top',
-                            primarySeriesColor: d.color || '#1769C2',
+                            backgroundColor: d.backgroundColor,
+                            titleColor: d.titleColor,
+                            titleFontSize: d.titleFontSize,
+                            borderRadius: d.borderRadius,
+                            dataLabelsVisible: d.dataLabelsVisible,
+                            legendPosition: d.legendPosition,
                           },
-                          sac_display_name: CHART_TYPE_CHOICES.find((c) => c.id === d.chart_type)?.label || d.chart_type,
+                          sac_display_name: chartTypeLabel(d.chart_type),
                         },
                       }));
                       handleResizeChart(editingChart.widget_id, {
-                        colSpan: Number(d.colSpan || 6),
-                        height: Number(d.height || 260),
+                        colSpan: d.colSpan,
+                        height: d.height,
                       });
                       if (d.position && activeDash) {
                         const dId = activeDash.dashboard_id;

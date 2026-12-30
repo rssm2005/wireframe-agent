@@ -278,9 +278,15 @@ class ChartRecommendationService:
                 "Core question before choosing ANY chart: 'If I were the business manager responsible for this process, "
                 "which charts would I absolutely need to monitor to understand performance, identify problems, and make better decisions?'\n"
                 + (
-                    f"YOU decide how many charts this model deserves: between {min_charts} and {max_charts}. Few measures and "
-                    f"dimensions -> {min_charts}; several distinct business questions -> more. Every chart must answer a question no other "
-                    "chart or KPI answers. Return them in reading order, most important first, and explain the number in `count_rationale`. "
+                    (
+                        f"Return EXACTLY {max_charts} charts: the {max_charts} that help this customer most to see performance, find the "
+                        "cause of a change and decide what to do. Think of more candidates first, then keep only the best. "
+                        if min_charts == max_charts else
+                        f"YOU decide how many charts this model deserves: between {min_charts} and {max_charts}. Few measures and "
+                        f"dimensions -> {min_charts}; several distinct business questions -> more. "
+                    ) +
+                    "Every chart must answer a question no other chart or KPI answers. Return them in reading order, most important first, "
+                    "and explain the choice in `count_rationale`. "
                     f"Never return fewer than {min_charts} charts: use other dimensions, a time trend or a second measure before stopping. "
                     "Mark 2 charts as primary. NEVER fabricate metrics, fields, or calculations:\n"
                     if min_charts else
@@ -288,7 +294,7 @@ class ChartRecommendationService:
                     "(recommend fewer if fewer genuinely useful insights exist; NEVER fabricate metrics, fields, or calculations):\n"
                 ) +
                 "- ROW 1 — 2 PRIMARY charts (highest business importance, decision value, and overall performance/risk).\n"
-                "- ROW 2 — 3 SUPPORTING charts that explain WHY the primary results occur (contributing factors, entity/product/org breakdowns, bottlenecks/exceptions). Do NOT repeat the primary chart.\n\n"
+                f"- ROW 2 — {min(5, max_charts) - 2} SUPPORTING charts that explain WHY the primary results occur (contributing factors, entity/product/org breakdowns, bottlenecks/exceptions). Do NOT repeat the primary chart.\n\n"
                 "Think in this order:\n"
                 "1. Infer the business process, operational risks, bottlenecks, and key decisions from sanitized metadata ONLY (0 data rows).\n"
                 "2. Prioritize relevant business categories ONLY where supported by actual fields: "
@@ -310,17 +316,17 @@ class ChartRecommendationService:
                 "`secondary_measure`, never on time.\n"
                 "   - `bullet`: actual against target, plan or budget. Only if the metadata has such a target field; put it in `secondary_measure`.\n"
                 "   - `bar_column`: ranking or comparison of one measure by one dimension.\n"
-                "   VARIETY: use a different chart type for each chart wherever the metadata supports it, at least 4 different types on "
-                "a dashboard of 5, and not more than one plain `bar_column`. With 2 suitable dimensions include a `heat_map`; with a SUM measure "
+                "   VARIETY: use a different chart type for each chart wherever the metadata supports it, "
+                "and not more than one plain `bar_column`. With 2 suitable dimensions include a `heat_map`; with a SUM measure "
                 "that has a prior year include a `waterfall`. Do NOT force a type whose measures or dimensions are missing.\n"
                 "   NEVER use `donut`, `pie`, `waterfall` or `scatterplot` on a time dimension, or `donut`/`pie` for rankings. "
                 "Never stack independent monetary measures into 100%.\n"
-                "4. DASHBOARD-LEVEL REVIEW (evaluate all 5 charts collectively before returning):\n"
-                "   - Ensure the 5 charts answer 5 DISTINCT business questions using diverse chart types and diverse dimensions.\n"
+                "4. DASHBOARD-LEVEL REVIEW (evaluate all charts collectively before returning):\n"
+                "   - Ensure every chart answers a DISTINCT business question, using diverse chart types and diverse dimensions.\n"
                 "   - At most 2 charts from the same basic visualization family (e.g., comparison, trend, distribution, relationship) "
                 "unless metadata genuinely limits valid alternatives.\n"
                 "   - Never use `area` when fill implies misleading cumulation.\n"
-                "5. STRICT TABLE EXCLUSION: NEVER recommend `table`, `scorecard`, or `reconciliation_table` inside the 5 analytical chart positions.\n"
+                "5. STRICT TABLE EXCLUSION: NEVER recommend `table`, `scorecard`, or `reconciliation_table` as one of the charts.\n"
                 "6. CUSTOMER-FACING DIMENSIONS: Prefer human-readable name/description dimensions (e.g., customer name, organization description, product description) over opaque technical IDs/codes whenever available in the metadata. NEVER use UUIDs or document numbers as primary chart dimensions.\n"
                 "7. Enforce compatible currencies and aggregations (never SUM non-additive measures, never mix incompatible currencies).\n"
                 "8. Write concise, descriptive enterprise `businessTitle`s (3-8 words, max 60 chars) — NOT conversational questions.\n"
@@ -557,7 +563,7 @@ class ChartRecommendationService:
         if (0 if min_charts else 1) <= len(llm_recs) < wanted and isinstance(raw_list, list):
             continuation_attempted = True
             # One spare, so a single invalid suggestion does not leave the dashboard short.
-            needed = min(target_count, wanted + (1 if min_charts else 0)) - len(llm_recs)
+            needed = wanted + (1 if min_charts else 0) - len(llm_recs)
             existing_sigs = [(r.measure, r.dimensions) for r in llm_recs]
             used_dims = {d for r in llm_recs for d in (r.dimensions or [])}
             eligible_dims = sorted(

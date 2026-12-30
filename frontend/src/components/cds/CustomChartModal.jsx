@@ -2,18 +2,7 @@ import { useState } from 'react';
 import { X, BarChart3, CheckCircle2, AlertTriangle } from 'lucide-react';
 import axios from 'axios';
 import { visibleDimensions } from '../../utils/dashboardViewModel';
-
-const SAC_CHART_TYPES = [
-  { id: 'bar_column', label: 'Bar / Column (SAC Native)' },
-  { id: 'stacked_bar_column', label: 'Stacked Bar / Column (SAC Native)' },
-  { id: 'line', label: 'Line Chart (SAC Native)' },
-  { id: 'area', label: 'Area Chart (SAC Native)' },
-  { id: 'combination_column_line', label: 'Combination Column & Line (SAC Native)' },
-  { id: 'donut', label: 'Donut Chart (SAC Native)' },
-  { id: 'pie', label: 'Pie Chart (SAC Native)' },
-  { id: 'waterfall', label: 'Waterfall Chart (SAC Native)' },
-  { id: 'table', label: 'Analytical Table (SAC Native)' },
-];
+import { CHART_TYPES } from '../../utils/chartTypes';
 
 const CustomChartModal = ({ open, classifiedModel, apiBase = '', onCreate, onClose }) => {
   const measures = (classifiedModel?.measures || []).filter((m) => !m.is_hidden);
@@ -110,7 +99,7 @@ const CustomChartModal = ({ open, classifiedModel, apiBase = '', onCreate, onClo
             <label>
               <strong>SAC Chart Type</strong>
               <select className="demo-search" style={{ width: '100%', marginTop: '4px' }} value={form.chart_type} onChange={(e) => setForm({ ...form, chart_type: e.target.value })}>
-                {SAC_CHART_TYPES.map((t) => <option key={t.id} value={t.id}>{t.label}</option>)}
+                {CHART_TYPES.map((t) => <option key={t.id} value={t.id}>{t.label}</option>)}
               </select>
             </label>
             <label>

@@ -334,7 +334,7 @@ async def cds_analyze_single_model(req: CDSAnalyzeModelRequest):
     def _timed_charts():
         t0 = time.perf_counter()
         res = chart_service.recommend(
-            classified, understanding, max_charts=5,
+            classified, understanding, max_charts=4,
             prepared_context=shared_cds_context, deadline_monotonic=chart_deadline,
             min_charts=4,
         )

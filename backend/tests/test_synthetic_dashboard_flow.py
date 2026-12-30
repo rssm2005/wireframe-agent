@@ -209,21 +209,22 @@ THREE_CHARTS = [
 FOURTH_CHART = ("Net Sales by Sales Channel", "NetAmount", "DistributionChannel")
 
 
-def test_llm_chooses_the_number_of_charts_and_their_order(analyze):
-    body, _ = analyze({**ONE_OF_EACH, "charts": [*THREE_CHARTS, _chart(*FOURTH_CHART)], "profile": {
+def test_llm_chooses_the_charts_and_their_order(analyze):
+    body, prompts = analyze({**ONE_OF_EACH, "charts": [*THREE_CHARTS, _chart(*FOURTH_CHART), _chart("Cost by Sales Region", "CostAmount", "SalesOrganization")], "profile": {
         "dashboard_title": "Sales and Cost Performance", "dashboard_subtitle": "Where sales grow and what they cost"}})
     charts = body["recommended_charts"]
-    assert [c["title"] for c in charts] == ["Monthly Net Sales", "Net Sales by Product Line", "Cost by Customer", FOURTH_CHART[0]]
+    assert [c["title"] for c in charts] == ["Monthly Net Sales", "Net Sales by Product Line", "Cost by Customer", FOURTH_CHART[0]], "the four most important ones"
+    assert any("EXACTLY 4 charts" in p for p in prompts)
     assert analyze.kinds.count("charts") == 1, "four charts are enough, so the LLM is not asked for more"
     assert body["dashboard_profile"]["title"] == "Sales and Cost Performance"
 
 
 @pytest.mark.parametrize("first", [THREE_CHARTS, [_chart("Sales by Nothing", "NoSuchField", "Nowhere")]])
-def test_llm_is_asked_again_until_there_are_four_or_five_charts(analyze, first):
+def test_llm_is_asked_again_until_there_are_four_charts(analyze, first):
     more = [_chart(*FOURTH_CHART), _chart("Cost by Sales Region", "CostAmount", "SalesOrganization"), *THREE_CHARTS]
     body, _ = analyze({**ONE_OF_EACH, "charts": first, "more_charts": more})
     assert analyze.kinds.count("charts") == 2
-    assert 4 <= len(body["recommended_charts"]) <= 5
+    assert len(body["recommended_charts"]) == 4
     assert all(c["selectionSource"] == "llm" for c in body["recommended_charts"])
 
 
@@ -412,8 +413,8 @@ def test_export_heat_map_is_an_editable_table():
         kind="heatmap", categories=["Jan", "Feb"], series=[{"name": "North", "values": [1, None]}],
         cells=[[{"text": "1.0 K", "color": "#0B3F78", "ink": "#FFFFFF"}, {"text": ""}]],
     ) if s.has_table]
-    assert [c.text for c in table.rows[0].cells] == ["", "Jan", "Feb"]
-    assert [c.text for c in table.rows[1].cells] == ["North", "1.0 K", ""]
+    assert [c.text.strip() for c in table.rows[0].cells] == ["", "Jan", "Feb"]
+    assert [c.text.strip() for c in table.rows[1].cells] == ["North", "1.0 K", ""]
 
 
 @pytest.mark.parametrize("kind,style,series", [("scatter", "column", 1), ("bullet", "column", 2), ("stacked", "stack", 2), ("stacked", "line", 2), ("donut", "pie", 1)])

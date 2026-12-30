@@ -366,6 +366,10 @@ export function resolveChartSeriesAggregation(fieldName, fieldMeta = null, chart
   // The backend decides this once per field and recommends only charts that can be calculated.
   const calc = fieldMeta?.calculation;
   if (calc?.mode) {
+    // Chosen in Edit Mode: figures that can be added up also have an average, a lowest and a highest value.
+    if (calc.mode === 'SUM' && chartMeta?.aggregation_chosen && ['AVG', 'MIN', 'MAX'].includes(chartAgg)) {
+      return { mode: chartAgg, reason: 'Chosen by the user' };
+    }
     return calc.mode === 'NONE'
       ? { mode: 'UNVERIFIED', reason: `${fieldMeta.label || fieldName} is a ratio or an average, and the data model does not say how to calculate it. Please choose another measure.` }
       : { ...calc, reason: 'Calculation defined by the CDS metadata' };

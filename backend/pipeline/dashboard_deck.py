@@ -75,6 +75,7 @@ class ChartTile(BaseModel):
     colors: List[str] = Field(default_factory=list, max_length=12)
     cells: List[List[Cell]] = Field(default_factory=list, max_length=12)
     axis_min: float = 0
+    color: str = Field(default="#1264B8", pattern=r"^#[0-9A-Fa-f]{6}$")  # of the current year, or of the first measure
 
 
 class DashboardView(BaseModel):
@@ -232,7 +233,7 @@ def _heatmap(slide, tile: ChartTile, x, y, w, h):
         paragraph = cell.text_frame.paragraphs[0]
         paragraph.alignment = align
         run = paragraph.add_run()
-        run.text = value
+        run.text = value or "\u00a0"  # an empty cell would take the height of 18 pt text
         run.font.size, run.font.name, run.font.bold, run.font.color.rgb = Pt(7.5), "Arial", bold, ink
 
     put(0, 0, "", GREY, WHITE, PP_ALIGN.LEFT)
@@ -267,7 +268,7 @@ def _scatter(slide, tile: ChartTile, x, y, w, h):
     drawn.format.line.fill.background()
     drawn.marker.style, drawn.marker.size = XL_MARKER_STYLE.CIRCLE, 9
     drawn.marker.format.fill.solid()
-    drawn.marker.format.fill.fore_color.rgb = BLUE
+    drawn.marker.format.fill.fore_color.rgb = _rgb(tile.color[1:])
     named = []
     spans = [max(p[k] for p in points) - min(p[k] for p in points) or 1 for k in (1, 2)]
     for i, (name, a, b) in enumerate(points):
@@ -360,7 +361,7 @@ def _chart(slide, tile: ChartTile, x, y, w, h):
         chart.value_axis.minimum_scale = max(0, tile.axis_min)  # PowerPoint starts bars of similar size near their value
     chart.category_axis.tick_label_position = TICK.LOW  # below the plot, also with negative values
 
-    colors = {s.name: c for s, c in zip(tile.series, (BLUE, LIGHT, NAVY, ORANGE))}
+    colors = {s.name: c for s, c in zip(tile.series, (_rgb(tile.color[1:]), LIGHT, NAVY, ORANGE))}
     if line_all and len(tile.series) > 1:
         colors[tile.series[1].name] = SLATE
     if tile.kind == "bullet" and len(tile.series) > 1:

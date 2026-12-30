@@ -4,6 +4,7 @@ import {
 } from 'lucide-react';
 import { groupAnalyticalChartsByStoryLayer, supportingColumns } from '../../utils/chartLayoutContract';
 import { buildKpiView, resolvePeriodFields, splitCurrentPrior, visibleDimensions } from '../../utils/dashboardViewModel';
+import { CHART_TYPES, chartTypeHint, chartTypeLabel, completeChart, titleForFields, usesSecondDimension, usesSecondMeasure } from '../../utils/chartTypes';
 import { evalKpiValue } from '../../utils/kpiEvaluation';
 
 const FILTER_CONTROL_OPTIONS = [
@@ -15,17 +16,6 @@ const FILTER_CONTROL_OPTIONS = [
   { id: 'searchable_lazy_select', label: 'Searchable Lazy Selector' },
   { id: 'geo_selector', label: 'Geographic Selector' },
   { id: 'boolean_toggle', label: 'Boolean Toggle' },
-];
-
-const SAC_CHART_OPTIONS = [
-  { id: 'bar_column', label: 'Bar / Column' },
-  { id: 'stacked_bar_column', label: 'Stacked Bar / Column' },
-  { id: 'line', label: 'Line' },
-  { id: 'area', label: 'Area' },
-  { id: 'combination_column_line', label: 'Combination Column & Line' },
-  { id: 'donut', label: 'Donut' },
-  { id: 'pie', label: 'Pie' },
-  { id: 'waterfall', label: 'Waterfall' },
 ];
 
 const ModelRecommendationsPanel = ({
@@ -59,12 +49,12 @@ const ModelRecommendationsPanel = ({
   const kpis = analysis?.scored_kpis || [];
   const charts = analysis?.recommended_charts || [];
   const filters = analysis?.recommended_filters || [];
-  const profile = analysis?.dashboard_profile || {};
   const acceptedKpis = acceptedKpiIdsByModel[currentModelId] || new Set();
   const acceptedCharts = acceptedChartIdsByModel[currentModelId] || new Set();
   const acceptedFilters = acceptedFilterIdsByModel[currentModelId] || new Set();
   const measures = (analysis?.classified_model?.measures || []).filter((m) => !m.is_hidden);
   const dims = visibleDimensions(analysis?.classified_model);
+  const usableMeasures = measures.filter((m) => m.calculation?.mode !== 'NONE');
 
   // Growth on the sample records: the same figure the dashboard shows beside each KPI.
   const sampleRows = analysis?.synthetic_rows || [];
@@ -135,15 +125,9 @@ const ModelRecommendationsPanel = ({
       <div className="demo-card">
         <div className="demo-card-header">
           <div>
-            <h3>
+            <h3 title={`Source: ${analysis.kpi_provider ? `${analysis.kpi_provider}${analysis.kpi_model ? ` (${analysis.kpi_model})` : ''}` : (analysis.generation_source || 'metadata_fallback')}`}>
               <Sparkles size={17} color="#1769C2" /> Recommended KPIs
             </h3>
-            <p className="demo-subtitle">
-              Calculated strictly from {analysis.lineage?.actual_count ?? 20} actual records ({analysis.lineage?.data_origin}).
-              {' '}Source: <strong>{analysis.kpi_provider ? `${analysis.kpi_provider}${analysis.kpi_model ? ` (${analysis.kpi_model})` : ''}` : (analysis.generation_source || 'metadata_fallback')}</strong>.
-              {' '}Recommended: <strong>{kpis.length}</strong> · Accepted: {acceptedKpis.size}/{kpis.length}.
-            </p>
-            {profile.kpi_count_rationale && <p className="demo-subtitle"><strong>Why {kpis.length} KPIs:</strong> {profile.kpi_count_rationale}</p>}
             {kpis.length < 3 && (analysis.kpi_validation || analysis.recommendation_count_status) && (
               <div
                 data-testid="kpi-shortfall-diagnostic"
@@ -249,10 +233,6 @@ const ModelRecommendationsPanel = ({
             <h3>
               <BarChart3 size={17} color="#1769C2" /> Recommended Charts
             </h3>
-            <p className="demo-subtitle">
-              Accepted: {acceptedCharts.size}/{charts.length}. All chart types exist in SAP Analytics Cloud.
-            </p>
-            {profile.chart_count_rationale && <p className="demo-subtitle"><strong>Why {charts.length} charts:</strong> {profile.chart_count_rationale}</p>}
           </div>
           <button type="button" className="btn-toggle" onClick={() => onOpenCustomChart(currentModelId)}>
             <Plus size={14} /> Create Custom Chart
@@ -265,13 +245,27 @@ const ModelRecommendationsPanel = ({
             supportingCharts: recSupportingCharts,
             diagnostics: chartDiag,
           } = groupAnalyticalChartsByStoryLayer(charts, {
-            getChartType: (ch) => ch?.chart_type || '',
+            // A table only gets here when the user chose it.
+            getChartType: (ch) => (ch?.chart_type === 'table' ? '' : ch?.chart_type || ''),
             getStoryLayer: (ch) => ch?.story_layer || null,
           });
           const renderRecChartCard = (ch) => {
             const idx = charts.findIndex((c) => c.chart_id === ch.chart_id);
             const isSel = acceptedCharts.has(ch.chart_id);
-            const chartTypeLabel = SAC_CHART_OPTIONS.find((o) => o.id === ch.chart_type)?.label || ch.sac_display_name || ch.chart_type;
+            const fields = { measures: usableMeasures, dimensions: dims, rows: sampleRows };
+            const change = (patch) => {
+              const next = completeChart({ ...ch, ...patch }, fields);
+              const sameFields = next.measure === ch.measure && next.dimensions.join() === (ch.dimensions || []).join();
+              const title = sameFields ? ch.title : titleForFields(next, analysis.classified_model);
+              onUpdateChart(currentModelId, ch.chart_id, { ...next, title, businessTitle: title, business_purpose: `Shows ${title}.`, analytical_question: '', sac_display_name: chartTypeLabel(next.chart_type) });
+            };
+            const hint = chartTypeHint(ch, fields);
+            const picker = (label, value, onChange, options, none = false) => (
+              <select className="sac-rec-select" value={value || ''} onChange={(e) => onChange(e.target.value)} title={label} aria-label={label}>
+                {(none || !value) && <option value="">{label}: none</option>}
+                {options.map((o) => <option key={o.technical_name} value={o.technical_name}>{o.label}</option>)}
+              </select>
+            );
             return (
               <div
                 key={ch.chart_id}
@@ -302,7 +296,7 @@ const ModelRecommendationsPanel = ({
                   </div>
 
                   <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap', fontSize: '0.69rem' }}>
-                    <span className="dim-chip">{chartTypeLabel}</span>
+                    <span className="dim-chip">{chartTypeLabel(ch.chart_type)}</span>
                     <span className="dim-chip">Agg: <strong>{ch.aggregation || 'SUM'}</strong></span>
                     <span className="dim-chip">{ch.story_layer === 'primary' ? 'Primary' : 'Supporting'}</span>
                   </div>
@@ -311,33 +305,22 @@ const ModelRecommendationsPanel = ({
                     <select
                       className="sac-rec-select"
                       value={ch.chart_type}
-                      onChange={(e) => onUpdateChart(currentModelId, ch.chart_id, { chart_type: e.target.value })}
+                      onChange={(e) => change({ chart_type: e.target.value })}
                       title="Change SAC Chart Type"
                     >
-                      {SAC_CHART_OPTIONS.map((o) => <option key={o.id} value={o.id}>{o.label}</option>)}
+                      {CHART_TYPES.map((o) => <option key={o.id} value={o.id}>{o.label}</option>)}
                     </select>
-                    <select
-                      className="sac-rec-select"
-                      value={ch.measure}
-                      onChange={(e) => onUpdateChart(currentModelId, ch.chart_id, { measure: e.target.value })}
-                      title="Replace Measure"
-                    >
-                      {measures.map((m) => <option key={m.technical_name} value={m.technical_name}>{m.label}</option>)}
-                    </select>
-                    <select
-                      className="sac-rec-select"
-                      value={ch.dimensions?.[0] || ''}
-                      onChange={(e) => onUpdateChart(currentModelId, ch.chart_id, { dimensions: e.target.value ? [e.target.value] : [] })}
-                      title="Replace Primary Dimension"
-                    >
-                      {dims.map((d) => <option key={d.technical_name} value={d.technical_name}>{d.label}</option>)}
-                    </select>
+                    {picker('Measure', ch.measure, (v) => change({ measure: v }), usableMeasures)}
+                    {picker('Dimension', ch.dimensions?.[0], (v) => change({ dimensions: [v, ch.dimensions?.[1]].filter((d, i, all) => d && all.indexOf(d) === i) }), dims)}
+                    {usesSecondDimension(ch.chart_type) && picker('Second dimension', ch.dimensions?.[1], (v) => change({ dimensions: [ch.dimensions?.[0], v].filter(Boolean) }), dims.filter((d) => d.technical_name !== ch.dimensions?.[0]))}
+                    {usesSecondMeasure(ch.chart_type) && picker('Second measure', ch.secondary_measure, (v) => change({ secondary_measure: v || null }), usableMeasures.filter((m) => m.technical_name !== ch.measure))}
                   </div>
+                  {hint && <div className="sac-rec-hint">{hint}</div>}
                 </div>
 
                 <div className="sac-rec-footer">
                   <span style={{ fontSize: '0.69rem', color: '#64748B', lineHeight: 1.35 }} title={ch.analytical_question || ch.business_purpose}>
-                    {ch.analytical_question || ch.sac_display_name}
+                    {ch.analytical_question || ''}
                   </span>
                   <div className="sac-rec-filter-actions">
                     <button type="button" className="sac-rec-icon-btn" onClick={() => onMoveChart(currentModelId, idx, -1)} disabled={idx === 0} aria-label="Move chart up"><ArrowUp size={11} /></button>
@@ -401,12 +384,9 @@ const ModelRecommendationsPanel = ({
       <div className="demo-card">
         <div className="demo-card-header">
           <div>
-            <h3>
+            <h3 title={`Source: ${analysis.filter_generation_source || 'metadata_fallback'}`}>
               <Filter size={17} color="#1769C2" /> Recommended Filters
             </h3>
-            <p className="demo-subtitle">
-              Analyzed {analysis.filter_validation?.total_dimensions_analyzed ?? dims.length} CDS dimensions ({analysis.filter_generation_source || 'metadata_fallback'}). Accepted: {acceptedFilters.size}/{filters.length}.
-            </p>
           </div>
           {lastRemovedFilter && lastRemovedFilter.modelId === currentModelId && onUndoRemoveFilter && (
             <button

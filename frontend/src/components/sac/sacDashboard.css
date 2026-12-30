@@ -2786,7 +2786,7 @@
 
 /* Header: logo with the same gap above, below and to its left, then the dashboard name */
 .sac-shell .sac-header { height: 58px; min-height: 58px; padding-left: 8px; }
-.sac-shell .sac-yash-logo { height: 42px; padding: 3px 7px; border-radius: 6px; box-sizing: border-box; }
+.sac-shell .sac-yash-logo { height: 42px; padding: 3px 9px; border-radius: 12px; box-sizing: border-box; }
 .sac-shell .sac-header-left { gap: 14px; }
 
 /* Cards in a row are equally wide */
@@ -2859,3 +2859,15 @@
 .saved-dialog .sac-topn-btn, .saved-open-row .sac-topn-btn { padding: 6px 12px; border: 1px solid #CBD5E1; border-radius: 6px; background: #FFFFFF; font-size: 0.8rem; font-weight: 600; color: #163A5F; cursor: pointer; }
 .saved-dialog .sac-topn-btn:hover, .saved-open-row .sac-topn-btn:hover { background: #F1F6FB; }
 .saved-dialog .sac-topn-btn.is-danger { color: #B42335; border-color: #FECACA; }
+
+/* Legend positions and card widths chosen in Edit Mode */
+.sac-card-legend.is-bottom { justify-content: center; flex-wrap: wrap; padding-top: 6px; }
+.sac-shell .sac-card-body.has-side-legend > .sac-card-plot { right: 126px; }
+.sac-card-legend.is-right { position: absolute; right: 0; top: 50%; transform: translateY(-50%); width: 118px; flex-direction: column; gap: 8px; white-space: normal; }
+.sac-chart-grid { display: grid; grid-auto-flow: dense; grid-template-columns: repeat(12, minmax(0, 1fr)); gap: var(--ds-gap); align-items: stretch; }
+.sac-chart-grid > .sac-dashboard-chart-cell { grid-column: span var(--span, 6); }
+@media (min-width: 1081px) { .sac-shell .sac-canvas.is-fit .sac-chart-grid { flex: 1 0 auto; grid-auto-rows: minmax(194px, 1fr); } }
+@media (max-width: 1080px) { .sac-chart-grid > .sac-dashboard-chart-cell { grid-column: 1 / -1; } }
+.sac-rec-hint { font-size: 0.7rem; line-height: 1.4; color: #7A5410; }
+.sac-shell .sac-card.sac-table-card > .sac-card-body { max-height: 236px; overflow-y: auto; }
+.demo-card .sac-primary-chart-row:not(.single-chart) { grid-template-columns: repeat(2, minmax(0, 1fr)); }

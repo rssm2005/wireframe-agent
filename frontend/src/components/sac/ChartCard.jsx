@@ -8,6 +8,7 @@ const ChartCard = ({
   sacType = 'bar_column',
   option = null,
   height = 230,
+  minHeight, // a plot with many rows keeps them readable
   fill = false,
   legend = null,
   unavailable = false,
@@ -29,6 +30,7 @@ const ChartCard = ({
   selected = false,
   onChartClick = null,
   children = null,
+  look = {}, // chosen in Edit Mode: backgroundColor, borderRadius, titleColor, titleFontSize, legendPosition
 }) => {
   const sacInfo = resolveSacChartType(sacType);
   const canInteract = Boolean(onChartClick);
@@ -36,8 +38,22 @@ const ChartCard = ({
   const isDraggable = Boolean(isEditMode && draggable);
   const effectiveHeight = (empty || unavailable) ? Math.min(height, 130) : height;
 
+  const legendAt = look.legendPosition || 'top';
+  const legendList = legend?.length > 0 && legendAt !== 'none' && (
+    <ul className={`sac-card-legend is-${legendAt}`} aria-label="Legend">
+      {legend.map((l) => (
+        <li key={l.name}>{l.color && <span className={`sac-legend-key ${l.line ? 'is-line' : ''}`} style={{ background: l.color }} />}{l.name}</li>
+      ))}
+    </ul>
+  );
+  const titleStyle = {
+    ...(look.titleColor ? { color: look.titleColor } : {}),
+    ...(look.titleFontSize ? { fontSize: `calc(${look.titleFontSize}px * var(--text-scale, 1))`, lineHeight: 1.3 } : {}),
+  };
+
   return (
     <article
+      style={{ ...(look.backgroundColor ? { background: look.backgroundColor } : {}), ...(look.borderRadius !== undefined ? { borderRadius: look.borderRadius } : {}) }}
       className={`sac-card ${interactive ? 'is-interactive' : ''} ${selected ? 'is-selected' : ''} ${isEditMode && isDragOver ? 'is-drag-over' : ''}`}
       data-sac-widget={sacInfo.type}
       draggable={isDraggable}
@@ -48,7 +64,7 @@ const ChartCard = ({
     >
       <div className="sac-card-header">
         <div className="sac-card-titles">
-          <h3 className="sac-card-title" title={title}>{title}</h3>
+          <h3 className="sac-card-title" title={title} style={titleStyle}>{title}</h3>
           {subtitle && <p className="sac-card-subtitle" title={subtitle}>{subtitle}</p>}
         </div>
         {(headerExtra || (legend?.length > 0 && unitNote)) && (
@@ -59,20 +75,14 @@ const ChartCard = ({
         )}
         {/* Centred above the plot on every card, so all plots start at the same height. */}
         <div className="sac-card-meta">
-          {legend?.length > 0 && (
-            <ul className="sac-card-legend" aria-label="Legend">
-              {legend.map((l) => (
-                <li key={l.name}>{l.color && <span className={`sac-legend-key ${l.line ? 'is-line' : ''}`} style={{ background: l.color }} />}{l.name}</li>
-              ))}
-            </ul>
-          )}
+          {legendAt === 'top' && legendList}
           {!legend?.length && unitNote && <span className="sac-card-unit-note">{unitNote}</span>}
         </div>
       </div>
 
       {isEditMode && editToolbar}
 
-      <div className={`sac-card-body ${fill ? 'is-fill' : ''}`} style={fill ? undefined : { height: `${effectiveHeight}px` }}>
+      <div className={`sac-card-body ${fill ? 'is-fill' : ''} ${legendAt === 'right' && legendList ? 'has-side-legend' : ''}`} style={fill ? (minHeight ? { minHeight } : undefined) : { height: `${effectiveHeight}px` }}>
         <div className="sac-card-plot">
         {unavailable ? (
           <div className="sac-unavailable-box">
@@ -92,7 +102,9 @@ const ChartCard = ({
           <div className="sac-empty-box">{emptyMessage}</div>
         )}
         </div>
+        {legendAt === 'right' && legendList}
       </div>
+      {legendAt === 'bottom' && legendList}
 
       {footerNote && <div className="sac-card-footnote">{footerNote}</div>}
     </article>

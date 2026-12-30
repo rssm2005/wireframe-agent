@@ -589,7 +589,7 @@ function App() {
       {!((appMode === 'cds' || appMode === 'demo') && sacDashboardActive) && (
       <header className="top-bar">
         <div className="brand">
-          <img src="/Yash.png" alt="Yash Technologies Logo" style={{ height: '32px', marginRight: '12px', objectFit: 'contain' }} />
+          <img src="/Yash.png" alt="Yash Technologies Logo" className="brand-logo" />
           <h1>SAC Agent</h1>
         </div>
       </header>
