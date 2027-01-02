@@ -1387,30 +1387,16 @@ class MultiDashboardGenerator:
         accepted_relationships: List[CrossModelRelationship],
     ) -> List[Dict[str, Any]]:
         results: List[Dict[str, Any]] = []
-        valid_rel_pairs = {
-            tuple(sorted([r.source_model, r.target_model]))
-            for r in accepted_relationships
-            if r.validation_status in ("valid", "warning")
-        }
-
         for dash in dashboards:
             if not dash.widgets:
                 raise ValueError(f"Dashboard '{dash.name}' has no widgets selected.")
 
-            source_ids = sorted({w.source_model_id for w in dash.widgets})
+            # Every widget has its own source model, as in a SAC story, so the models need no relationship.
+            # The first model used leads the dashboard.
+            source_ids = list(dict.fromkeys(w.source_model_id for w in dash.widgets))
             for sid in source_ids:
                 if sid not in models_by_id:
                     raise ValueError(f"Dashboard '{dash.name}' references unknown CDS model '{sid}'.")
-
-            # If multiple models are combined on one dashboard, ensure relationships are valid & accepted
-            if len(source_ids) > 1:
-                for i in range(len(source_ids)):
-                    for j in range(i + 1, len(source_ids)):
-                        pair = tuple(sorted([source_ids[i], source_ids[j]]))
-                        if pair not in valid_rel_pairs:
-                            raise ValueError(
-                                f"Dashboard '{dash.name}' combines '{source_ids[i]}' and '{source_ids[j]}' without an accepted valid cross-model relationship."
-                            )
 
             # Validate every KPI & chart widget against its own source CDS model
             kpi_widgets = [w for w in dash.widgets if w.kind == "kpi" and w.kpi]
@@ -1458,7 +1444,7 @@ class MultiDashboardGenerator:
                 for idx, kw in enumerate(kpi_widgets):
                     k = validated_kpis[idx]
                     bp_widgets.append({
-                        "widgetId": k.kpi_id,
+                        "widgetId": kw.widget_id if len(source_ids) > 1 else k.kpi_id,
                         "widgetName": k.kpi_name,
                         "widgetType": "KPI",
                         "dashboardPage": dash.name,

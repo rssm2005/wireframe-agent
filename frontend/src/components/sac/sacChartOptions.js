@@ -261,6 +261,19 @@ export const resolveMeasureFormatSpec = (fieldName, fieldMeta = {}, chart = {}, 
   return { kind: 'number', currency: resolvedCurrency, unit: unitRaw };
 };
 
+const SCALES = { none: [1, ''], thousand: [1e3, ' K'], million: [1e6, ' M'], billion: [1e9, ' B'] };
+/** Number format picked in Edit Mode: `scale` and `decimals`; what was not picked stays automatic. */
+const chosenFormat = (num, kind, spec, { compact, includeSymbol }) => {
+  const scaled = ['currency', 'quantity', 'number'].includes(kind);
+  const auto = Math.abs(num) >= 1e6 ? 'million' : Math.abs(num) >= 1e3 ? 'thousand' : 'none';
+  const [by, suffix] = scaled ? SCALES[spec.scale] || SCALES[auto] : SCALES.none;
+  const digits = Number.isInteger(spec.decimals) ? spec.decimals : by === 1 && kind !== 'percent' ? 0 : 1;
+  const text = (num / by).toLocaleString('en-US', { minimumFractionDigits: compact ? 0 : digits, maximumFractionDigits: compact ? Math.min(digits, 1) : digits });
+  const symbol = includeSymbol && kind === 'currency' ? { EUR: '€', GBP: '£', USD: '$', INR: '₹' }[spec.currency] || '' : '';
+  const unit = kind === 'percent' ? '%' : kind === 'duration' ? (compact ? ' d' : ` ${spec.unit || 'days'}`) : kind === 'quantity' && !compact && spec.unit ? ` ${spec.unit}` : '';
+  return `${num < 0 && symbol ? '-' : ''}${symbol}${symbol ? text.replace('-', '') : text}${suffix}${unit}`;
+};
+
 export const formatAxisOrTooltipValue = (
   value,
   spec = { kind: 'number', currency: 'USD', unit: '' },
@@ -271,6 +284,7 @@ export const formatAxisOrTooltipValue = (
   if (!Number.isFinite(num)) return '—';
 
   const kind = spec?.kind || 'number';
+  if (spec?.scale || Number.isInteger(spec?.decimals)) return chosenFormat(num, kind, spec, { compact, includeSymbol });
   if (kind === 'percent') {
     return `${num.toFixed(compact ? 0 : 1)}%`;
   }

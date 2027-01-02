@@ -247,6 +247,14 @@ def test_llm_is_asked_again_until_there_are_five_or_six_kpis(analyze):
     assert not any("in every record" in p for p in prompts)
 
 
+def test_missing_kpis_come_from_the_metadata_only_after_asking_again(analyze):
+    only = [_kpi("Net Sales", "NetAmount"), _kpi("Cost Ratio %", "CostAmount", "FORMULA", "SUM(CostAmount) / SUM(NetAmount) * 100")]
+    body, _ = analyze({**ONE_OF_EACH, "kpis": only})
+    assert analyze.kinds.count("kpis") >= 2
+    names = [s["kpi"]["kpi_name"] for s in body["scored_kpis"]]
+    assert {"Net Sales", "Cost Ratio %"} <= set(names) and 2 < len(names) <= 6 and len(set(names)) == len(names)
+
+
 def test_five_kpis_are_enough(analyze):
     kpis = [_kpi("Net Sales", "NetAmount"), _kpi("Total Cost", "CostAmount"), _kpi("Active Customers", "SoldToParty", "COUNT_DISTINCT"),
             _kpi("Cost Ratio %", "CostAmount", "FORMULA", "SUM(CostAmount) / SUM(NetAmount) * 100"),

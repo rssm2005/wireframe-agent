@@ -328,6 +328,7 @@ async def cds_analyze_single_model(req: CDSAnalyzeModelRequest):
         t0 = time.perf_counter()
         res = recommend_kpis(
             classified, 5, 6, shared_cds_context, kpi_deadline, llm_decides_count=True, local_rows=actual_rows,
+            ensure_minimum=True,  # only if the LLM was asked again and still gave fewer than 5
         )
         return res, round((time.perf_counter() - t0) * 1000, 1)
 

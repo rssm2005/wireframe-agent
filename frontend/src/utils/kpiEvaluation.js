@@ -72,6 +72,7 @@ export function evaluateFormula(rows, formula) {
     }
     if (/^\d/.test(t)) return Number(t);
     if (tokens[at] !== '(') return aggregated('SUM', t);
+    if (/^abs$/i.test(t)) return Math.abs(factor());
     const field = tokens[at + 1];
     at += 3; // "(", field, ")"
     return aggregated(String(t).toUpperCase(), field);
@@ -197,6 +198,14 @@ export function evaluateKpiWithStatus(rows, kpi, fieldMeta = null) {
       val = (numSum / denVal) * periodDays;
     }
     return { value: val, status: 'verified_ratio', aggregationUsed: 'RATIO', reason: 'Calculated from aggregated numerator and denominator' };
+  }
+
+  // Any other complete formula is calculated exactly as it is written.
+  const parts = formulaStr.match(/[A-Za-z_]\w*/g)?.filter((w) => !/^(SUM|AVG|MIN|MAX|COUNT|COUNT_DISTINCT|ABS)$/i.test(w)) || [];
+  if (parts.length && (/[-+*/]/.test(formulaStr) || (agg === 'FORMULA' && !/^SUM\(/i.test(formulaStr))) && /^[\w\s.()+*/-]+$/.test(formulaStr) && parts.every((f) => hasFieldInRows(rows, f))
+    && toFiniteNumber(kpi.period_days || kpi.reporting_period_days) === null) {
+    const value = evaluateFormula(rows, formulaStr);
+    if (value !== null) return { value, status: formulaStr.includes('/') ? 'verified_ratio' : 'valid', aggregationUsed: 'FORMULA', reason: 'Calculated with the formula' };
   }
 
   if (formulaStr && Array.isArray(kpi.source_measures) && kpi.source_measures.length >= 2 && fNoSpace.includes('/')) {

@@ -53,7 +53,7 @@ const ChartCard = ({
 
   return (
     <article
-      style={{ ...(look.backgroundColor ? { background: look.backgroundColor } : {}), ...(look.borderRadius !== undefined ? { borderRadius: look.borderRadius } : {}) }}
+      style={{ ...(look.backgroundColor ? { background: look.backgroundColor } : {}), ...(look.borderColor ? { borderColor: look.borderColor } : {}), ...(look.borderRadius !== undefined ? { borderRadius: look.borderRadius } : {}) }}
       className={`sac-card ${interactive ? 'is-interactive' : ''} ${selected ? 'is-selected' : ''} ${isEditMode && isDragOver ? 'is-drag-over' : ''}`}
       data-sac-widget={sacInfo.type}
       draggable={isDraggable}

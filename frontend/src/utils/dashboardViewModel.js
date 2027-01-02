@@ -164,7 +164,7 @@ function bucketRows(rows, keyFn) {
  * Time fields line up by month or quarter, so both years share one axis.
  * Other fields are ranked by current year value and cut to `limit`.
  */
-export function buildChartView({ split, dimension, aggregate, limit = 8, rank = 'all', name = '', growthOptions = {} }) {
+export function buildChartView({ split, dimension, aggregate, limit = 8, rank = 'all', rankCount = 5, name = '', growthOptions = {} }) {
   const all = [...split.current, ...split.prior];
   const grain = dimension ? timeGrain(dimension, all.find((r) => text(r?.[dimension]))?.[dimension]) : null;
 
@@ -194,7 +194,7 @@ export function buildChartView({ split, dimension, aggregate, limit = 8, rank = 
   } else {
     const dir = rank === 'bottom5' ? 1 : -1;
     keys.sort((a, b) => dir * ((cell(cur, a) ?? 0) - (cell(cur, b) ?? 0)));
-    keys = keys.slice(0, rank === 'all' ? limit : 5);
+    keys = keys.slice(0, rank === 'all' ? limit : rankCount);
   }
 
   const labelOf = (key) => {
@@ -312,4 +312,22 @@ export function buildBridgeView({ split, dimension, aggregate, limit = 5 }) {
     start = Math.max(0, Math.floor((low - (high - low) * 0.6) / unit) * unit);
   }
   return { steps, start, hasPrior: all.hasPrior, labels: steps.map((s) => s.label), rawValues: steps.map((s) => s.raw) };
+}
+
+/** The same categories in another order: 'value_asc', 'name_asc' or 'name_desc'. Time always stays in time order. */
+export function sortChartView(view, sortBy) {
+  if (!view || view.grain || !sortBy || sortBy === 'value_desc') return view;
+  const order = view.labels.map((_, i) => i).sort((a, b) => (
+    sortBy === 'value_asc' ? (view.current[a] ?? 0) - (view.current[b] ?? 0)
+      : (sortBy === 'name_desc' ? -1 : 1) * String(view.labels[a]).localeCompare(String(view.labels[b]), undefined, { numeric: true })
+  ));
+  const arrange = (list) => order.map((i) => list[i]);
+  const lists = ['labels', 'current', 'prior', 'growth', 'rawValues', 'bucketsCurrent'];
+  return { ...view, ...Object.fromEntries(lists.map((k) => [k, arrange(view[k])])) };
+}
+
+/** Rows that match the filters of one single widget: [{ field, values }]. */
+export function applyWidgetFilters(rows, filters = []) {
+  const active = filters.filter((f) => f.field && f.values?.length);
+  return active.length ? rows.filter((r) => active.every((f) => f.values.includes(text(r?.[f.field])))) : rows;
 }

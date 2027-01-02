@@ -44,3 +44,18 @@ export function withDataLabels(option, show, fmts = []) {
     }),
   };
 }
+
+/** Gridlines and axis labels switched off in Edit Mode; undefined keeps what suits the chart. */
+export function withAxes(option, { gridlines, axisLabels } = {}) {
+  if (gridlines === undefined && axisLabels === undefined) return option;
+  const change = (axis) => {
+    if (!axis) return axis;
+    const one = (a) => (a.type !== 'value' ? a : {
+      ...a,
+      ...(gridlines === undefined ? {} : { ...(gridlines ? { show: true } : {}), splitLine: { ...a.splitLine, show: gridlines } }),
+      ...(axisLabels === undefined ? {} : { ...(axisLabels ? { show: true } : {}), axisLabel: { ...a.axisLabel, show: axisLabels } }),
+    });
+    return Array.isArray(axis) ? axis.map(one) : one(axis);
+  };
+  return { ...option, xAxis: change(option.xAxis), yAxis: change(option.yAxis) };
+}

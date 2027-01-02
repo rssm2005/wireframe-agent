@@ -5,6 +5,7 @@ import {
 import { groupAnalyticalChartsByStoryLayer, supportingColumns } from '../../utils/chartLayoutContract';
 import { buildKpiView, resolvePeriodFields, splitCurrentPrior, visibleDimensions } from '../../utils/dashboardViewModel';
 import { CHART_TYPES, chartTypeHint, chartTypeLabel, completeChart, titleForFields, usesSecondDimension, usesSecondMeasure } from '../../utils/chartTypes';
+import CombinedDashboardCard from './CombinedDashboardCard';
 import { evalKpiValue } from '../../utils/kpiEvaluation';
 
 const FILTER_CONTROL_OPTIONS = [
@@ -39,6 +40,9 @@ const ModelRecommendationsPanel = ({
   onMoveChart,
   onNextToCompose,
   isGenerating = false,
+  acceptedModels = [],
+  combine = { on: true, name: '', picked: null },
+  onCombine,
 }) => {
   const [activeTabId, setActiveTabId] = useState(() => selectedModelIds[0] || '');
   const [editingFilter, setEditingFilter] = useState(null);
@@ -120,6 +124,8 @@ const ModelRecommendationsPanel = ({
           })}
         </div>
       </div>
+
+      {acceptedModels.length > 1 && <CombinedDashboardCard models={acceptedModels} combine={combine} onCombine={onCombine} />}
 
       {/* Category 1: Recommended KPI Widgets */}
       <div className="demo-card">

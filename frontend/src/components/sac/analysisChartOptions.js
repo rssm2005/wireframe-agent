@@ -50,6 +50,8 @@ export function buildHeatMap(view, { cyLabel, pyLabel, fmt, currency, growthOf, 
     series: [{
       type: 'heatmap', data, cursor: 'pointer',
       label: { show: readable, fontSize: FS, fontWeight: 600, fontFamily: FONT, formatter: (p) => (p.value[2] === '-' ? '' : num(p.value[2], fmt)) },
+      // Smaller text in narrow cells, so neighbouring values never run into each other.
+      labelLayout: ({ rect, labelRect }) => (labelRect.width > rect.width - 6 ? { fontSize: Math.max(7.5, (FS * (rect.width - 6)) / labelRect.width) } : {}),
       itemStyle: { borderColor: '#FFFFFF', borderWidth: 2, borderRadius: 3 },
       emphasis: { itemStyle: { borderColor: '#0F2747', borderWidth: 1.5 } },
     }],

@@ -741,6 +741,25 @@ _CURRENCY_SUFFIX_RE = re.compile(
 )
 
 
+def _formula_key(formula: str) -> Tuple[str, str]:
+    """One key for formulas that give the same figure: spaces, currency variants and brackets do not matter."""
+    f_clean = re.sub(r"\s+", "", formula)
+    # Normalize currency suffixes inside compound formulas for deduplication
+    norm_f = re.sub(
+        r"([A-Za-z_][A-Za-z0-9_]*)(?:InEUR|InUSD|InGBP|InINR|InJPY|InCHF|InAUD|InCAD|InCompanyCodeCurrency|InTransactionCurrency|InGlobalCurrency)\b",
+        r"\1",
+        f_clean,
+        flags=re.IGNORECASE,
+    ).lower()
+    # "(a / b) * 100", "a / NULLIF(b, 0) * 100" and "a * 100 / b" are one ratio.
+    plain = re.sub(r"nullif\((.+?\)),0\)", r"\1", norm_f)
+    plain = re.sub(r"\*100(?:\.0+)?(?![\d.])", "", plain)
+    ratio = re.fullmatch(r"\(*([a-z_]+\(\w+\))\)*/\(*([a-z_]+\(\w+\))\)*", plain)
+    if ratio:
+        return ("ratio", f"{ratio.group(1)}/{ratio.group(2)}")
+    return ("formula", norm_f)
+
+
 def _semantic_concept_key(rec: KpiRecommendation) -> Tuple[str, str]:
     """
     Normalize currency-variant measure names and trivial single-field aggregation
@@ -758,14 +777,7 @@ def _semantic_concept_key(rec: KpiRecommendation) -> Tuple[str, str]:
         if single_agg_m:
             base = _CURRENCY_SUFFIX_RE.sub("", single_agg_m.group(2)).lower()
             return (base, single_agg_m.group(1).upper())
-        # Normalize currency suffixes inside compound formulas for deduplication
-        norm_f = re.sub(
-            r"([A-Za-z_][A-Za-z0-9_]*)(?:InEUR|InUSD|InGBP|InINR|InJPY|InCHF|InAUD|InCAD|InCompanyCodeCurrency|InTransactionCurrency|InGlobalCurrency)\b",
-            r"\1",
-            f_clean,
-            flags=re.IGNORECASE,
-        ).lower()
-        return ("formula", norm_f)
+        return _formula_key(f_clean)
     base = _CURRENCY_SUFFIX_RE.sub("", rec.source_measure).lower()
     return (base, agg_u)
 
@@ -1116,7 +1128,7 @@ Each object inside "kpis" MUST include:
             ]
             unused_derived = [
                 cm.formula for cm in derived_opps
-                if ("formula", re.sub(r"\s+", "", cm.formula).lower()) not in seen_concepts
+                if _formula_key(cm.formula) not in seen_concepts
             ]
             if len(accepted) >= wanted:
                 continuation_stop_reason = "target_reached"

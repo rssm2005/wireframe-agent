@@ -11,6 +11,10 @@ import CustomKPIModal from './CustomKPIModal';
 import CustomChartModal from './CustomChartModal';
 import LLMBlueprintDashboard from './LLMBlueprintDashboard';
 import SavedDashboardsDialog from './SavedDashboardsDialog';
+import { combinedDashboard, modelDashboard, modelLabel } from '../../utils/combinedDashboard';
+import { evalKpiValue } from '../../utils/kpiEvaluation';
+import { formatAxisOrTooltipValue } from '../sac/sacChartOptions';
+import { formatSapPeriodLabel } from '../../utils/semanticLabels';
 import { fromSavedState, toSavedState } from '../../utils/savedDashboards';
 import '../sac/sacDashboard.css';
 
@@ -41,7 +45,8 @@ const CDSWorkspace = ({ apiBase = '', onDashboardActiveChange }) => {
   const [acceptedKpiIdsByModel, setAcceptedKpiIdsByModel] = useState({});
   const [acceptedChartIdsByModel, setAcceptedChartIdsByModel] = useState({});
   const [acceptedFilterIdsByModel, setAcceptedFilterIdsByModel] = useState({});
-  const [dashboards, setDashboards] = useState([]);
+  // Several models: one dashboard for all of them, unless the user wants one each. picked null = the suggestion.
+  const [combine, setCombine] = useState({ on: true, name: '', picked: null });
   const [generatedDashboards, setGeneratedDashboards] = useState([]);
 
   const [savedDialog, setSavedDialog] = useState(null); // { mode: 'save' | 'open', view }
@@ -512,93 +517,32 @@ const CDSWorkspace = ({ apiBase = '', onDashboardActiveChange }) => {
     }
   };
 
-  const handleEnterCompose = () => {
-    if (dashboards.length === 0) {
-      // Pre-populate Option A (one dashboard per model) as an editable starting composition
-      const init = selectedModelIds
-        .filter((mid) => Boolean(modelAnalyses[mid]))
-        .map((mid) => {
-          const an = modelAnalyses[mid];
-          const kSet = acceptedKpiIdsByModel[mid] || new Set();
-          const cSet = acceptedChartIdsByModel[mid] || new Set();
-          const fSet = acceptedFilterIdsByModel[mid] || new Set();
-          const acceptedFilters = (an.recommended_filters || []).filter((f) => fSet.has(f.filter_id));
-          const widgets = [
-            ...(an.scored_kpis || []).filter((s) => kSet.has(s.kpi.kpi_id)).map((s) => ({
-              widget_id: `${mid}__${s.kpi.kpi_id}`,
-              kind: 'kpi',
-              source_model_id: mid,
-              size: 'kpi',
-              kpi: s.kpi,
-              label: s.kpi.kpi_name,
-            })),
-            ...(an.recommended_charts || []).filter((c) => cSet.has(c.chart_id)).map((c, idx) => ({
-              widget_id: `${mid}__${c.chart_id}`,
-              kind: 'chart',
-              source_model_id: mid,
-              size: (c.col_span === 6 || idx < 2) ? 'half' : 'third',
-              chart: c,
-              label: c.title,
-            })),
-          ];
-          const topic = an.dashboard_profile?.title || 'Business Performance';
-          return {
-            dashboard_id: `dash_${mid.toLowerCase()}`,
-            name: /dashboard|overview|cockpit/i.test(topic) ? topic : `${topic} Dashboard`,
-            layout_mode: 'per_model',
-            widgets,
-            accepted_filters: acceptedFilters,
-          };
-        });
-      setDashboards(init);
-    }
-    markStep(3);
-  };
+  /** The analysed models with what the user accepted of each. */
+  const acceptedModels = selectedModelIds.filter((id) => modelAnalyses[id]).map((id) => {
+    const an = modelAnalyses[id];
+    const has = (byModel, key) => (byModel[id] || new Set()).has(key);
+    return {
+      id,
+      analysis: an,
+      kpis: (an.scored_kpis || []).filter((s) => has(acceptedKpiIdsByModel, s.kpi.kpi_id)),
+      charts: (an.recommended_charts || []).filter((c) => has(acceptedChartIdsByModel, c.chart_id)),
+      filters: (an.recommended_filters || []).filter((f) => has(acceptedFilterIdsByModel, f.filter_id)),
+    };
+  });
 
   const handleGenerateDashboards = async () => {
     setIsGenerating(true);
     setError(null);
     try {
-      const composedDashboards = selectedModelIds
-        .filter((mid) => Boolean(modelAnalyses[mid]))
-        .map((mid) => {
-          const an = modelAnalyses[mid];
-          const kSet = acceptedKpiIdsByModel[mid] || new Set();
-          const cSet = acceptedChartIdsByModel[mid] || new Set();
-          const fSet = acceptedFilterIdsByModel[mid] || new Set();
-          const acceptedFilters = (an.recommended_filters || []).filter((f) => fSet.has(f.filter_id));
-          const widgets = [
-            ...(an.scored_kpis || []).filter((s) => kSet.has(s.kpi.kpi_id)).map((s) => ({
-              widget_id: `${mid}__${s.kpi.kpi_id}`,
-              kind: 'kpi',
-              source_model_id: mid,
-              size: 'kpi',
-              kpi: s.kpi,
-              label: s.kpi.kpi_name,
-            })),
-            ...(an.recommended_charts || []).filter((c) => cSet.has(c.chart_id)).map((c, idx) => ({
-              widget_id: `${mid}__${c.chart_id}`,
-              kind: 'chart',
-              source_model_id: mid,
-              size: (c.col_span === 6 || idx < 2) ? 'half' : 'third',
-              chart: c,
-              label: c.title,
-            })),
-          ];
-          const topic = an.dashboard_profile?.title || 'Business Performance';
-          return {
-            dashboard_id: `dash_${mid.toLowerCase()}`,
-            name: /dashboard|overview|cockpit/i.test(topic) ? topic : `${topic} Dashboard`,
-            layout_mode: 'per_model',
-            widgets,
-            accepted_filters: acceptedFilters,
-          };
-        });
-      setDashboards(composedDashboards);
-
+      const composed = acceptedModels.length > 1 && combine.on
+        ? [combinedDashboard(acceptedModels, combine.picked, combine.name)]
+        : acceptedModels.map(modelDashboard).map((d, i, all) => (
+          // Two models can get the same title; the model name tells their tabs apart.
+          all.some((x, j) => j !== i && x.name === d.name) ? { ...d, name: `${d.name} (${modelLabel(acceptedModels[i].analysis, acceptedModels[i].id)})` } : d
+        ));
       const acceptedRels = relationships.filter((r) => acceptedRelIds.has(r.relationship_id));
       const res = await axios.post(`${apiBase}/api/v1/cds/generate-dashboards`, {
-        dashboards: composedDashboards,
+        dashboards: composed,
         accepted_relationships: acceptedRels,
       });
       setLlmBlueprint(null);
@@ -708,7 +652,7 @@ const CDSWorkspace = ({ apiBase = '', onDashboardActiveChange }) => {
           generatedDashboards={generatedDashboards}
           modelAnalyses={modelAnalyses}
           onBackToCompose={() => setActiveStep(2)}
-          onUpdateDashboards={setGeneratedDashboards}
+          onEditsSaved={(edits) => setReopened((prev) => ({ ...prev, view: { ...prev.view, edits } }))}
           onSaveDashboard={(view) => setSavedDialog({ mode: 'save', view })}
           onOpenSaved={() => setSavedDialog({ mode: 'open' })}
           initialView={reopened.view}
@@ -919,6 +863,9 @@ const CDSWorkspace = ({ apiBase = '', onDashboardActiveChange }) => {
                 return { ...prev, [mid]: { ...prev[mid], recommended_charts: list } };
               });
             }}
+            acceptedModels={acceptedModels}
+            combine={combine}
+            onCombine={(patch) => setCombine((prev) => ({ ...prev, ...patch }))}
             onNextToCompose={handleGenerateDashboards}
             isGenerating={isGenerating}
           />
@@ -927,11 +874,16 @@ const CDSWorkspace = ({ apiBase = '', onDashboardActiveChange }) => {
         {editingKpiCtx && (
           <KPIEditorDrawer
             key={editingKpiCtx.scoredKpi?.kpi?.kpi_id}
-            open={true}
             scoredKpi={editingKpiCtx.scoredKpi}
+            modelId={editingKpiCtx.modelId}
             classifiedModel={modelAnalyses[editingKpiCtx.modelId]?.classified_model}
-            actualRecords={modelAnalyses[editingKpiCtx.modelId]?.actual_rows || []}
-            apiBase={apiBase}
+            resultOf={(kpi) => {
+              const an = modelAnalyses[editingKpiCtx.modelId];
+              const meta = (an?.classified_model?.measures || []).find((m) => m.technical_name === kpi.source_measure);
+              const value = evalKpiValue((an?.synthetic_rows || []).filter((r) => r.__period !== 'PY'), kpi, kpi.formula_text ? null : meta);
+              return value === null ? '' : formatAxisOrTooltipValue(value, { kind: kpi.format_hint === 'integer' ? 'number' : kpi.format_hint, ...kpi.number_format }, { includeSymbol: false });
+            }}
+            valuesOf={(mid, field) => [...new Set((modelAnalyses[mid]?.synthetic_rows || []).map((r) => String(r?.[field] ?? '').trim()).filter(Boolean))].sort().map((v) => [v, formatSapPeriodLabel(v, field)])}
             onSave={(updated) => {
               const mid = editingKpiCtx.modelId;
               setModelAnalyses((prev) => ({

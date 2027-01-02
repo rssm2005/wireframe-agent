@@ -1,10 +1,9 @@
-import { useState, useMemo } from 'react';
+import { useState } from 'react';
 import axios from 'axios';
-import { Pencil, Plus, Trash2, X } from 'lucide-react';
+import { Pencil, Plus, Redo2, Undo2, X } from 'lucide-react';
 import {
   applyGlobalFilters,
   resolveModelSemantics,
-  resolveModelDisplayName,
   resolveBusinessChartTitle,
   humanizeTechnicalField,
   sumField,
@@ -20,13 +19,18 @@ import {
   filterRowsByLinkedSelections,
 } from '../../utils/linkedAnalysisManager';
 import {
-  MONTHS, buildBridgeView, buildChartView, buildKpiView, buildMatrixView, buildStackView, growth, monthOf, monthRangeLabel, monthlyGrowth, inPeriod, yearMonthOf, resolvePeriodFields, splitCurrentPrior, timeGrain, visibleDimensions,
+  MONTHS, applyWidgetFilters, sortChartView, buildBridgeView, buildChartView, buildKpiView, buildMatrixView, buildStackView, growth, monthOf, monthRangeLabel, monthlyGrowth, inPeriod, yearMonthOf, resolvePeriodFields, splitCurrentPrior, timeGrain, visibleDimensions,
 } from '../../utils/dashboardViewModel';
 import { scaleOption } from '../../utils/chartScale';
 import { useDashboardScale } from '../../utils/dashboardScale';
 import { groupAnalyticalChartsByStoryLayer, supportingColumns } from '../../utils/chartLayoutContract';
-import { CHART_TYPES, chartTypeHint, chartTypeLabel, completeChart, titleForFields } from '../../utils/chartTypes';
-import { heatRamp, paletteFrom, withDataLabels } from '../../utils/chartLook';
+import { titleForFields } from '../../utils/chartTypes';
+import { matchingField, modelLabel } from '../../utils/combinedDashboard';
+import { applyEdits, change, put, redo, startHistory, undo } from '../../utils/dashboardEdits';
+import { chartDraft, draftProblem, filterDraft, kpiDraft, usableMeasures, withDraft } from '../../utils/editDrafts';
+import { checkFormula, FORMULA_MEASURE, formulaField } from '../../utils/formula';
+import { buildStoryBlueprint } from '../../utils/storyBlueprint';
+import { heatRamp, paletteFrom, withAxes, withDataLabels } from '../../utils/chartLook';
 import {
   evaluateKpiWithStatus,
   evalKpiValue,
@@ -35,6 +39,7 @@ import {
 } from '../../utils/kpiEvaluation';
 import {
   businessLabel,
+  formatSapPeriodLabel,
   resolveChartExecutionStatus,
 } from '../../utils/semanticLabels';
 import {
@@ -56,8 +61,11 @@ import KPICard from '../sac/KPICard';
 import KPIDiagnosticPanel from './KPIDiagnosticPanel';
 import ChartCard from '../sac/ChartCard';
 import AnalyticalTable from '../sac/AnalyticalTable';
-import BlueprintViewer from './BlueprintViewer';
-import KPIEditorDrawer from './KPIEditorDrawer';
+import StoryBlueprintViewer from './StoryBlueprintViewer';
+import { KpiEditor } from './KPIEditorDrawer';
+import ChartEditor from '../edit/ChartEditor';
+import FilterEditor from '../edit/FilterEditor';
+import '../edit/editPanel.css';
 import EChart from '../sac/EChart';
 
 const isPicked = (val) => (Array.isArray(val) ? val.length > 0 : Boolean(val) && val !== 'ALL');
@@ -69,19 +77,9 @@ const sampleRowsOf = (an) => {
     : (an?.exploratory_rows || []).filter((r) => r.__lineage === 'synthetic');
 };
 
-/** Added charts that saving has not already made part of the dashboard. */
-const notYetIn = (widgets = [], added = []) => added.filter((a) => !widgets.some((w) => w.widget_id === a.widget_id));
-
-/** Charts in the order chosen in Edit Mode; the first positions make up the top row. */
-const inChosenOrder = (widgets, order) => {
-  if (!order?.length) return widgets;
-  const sorted = [
-    ...order.map((id) => widgets.find((w) => w.widget_id === id)).filter(Boolean),
-    ...widgets.filter((w) => !order.includes(w.widget_id)),
-  ];
-  const lead = Math.min(2, widgets.filter((w) => w.chart?.story_layer === 'primary').length);
-  return sorted.map((w, i) => ({ ...w, chart: { ...w.chart, story_layer: i < lead ? 'primary' : 'supporting' } }));
-};
+/** The values of one field as [value, text], for picking. */
+const valuesOfField = (rows, field) => [...new Set(rows.map((r) => String(r?.[field] ?? '').trim()).filter(Boolean))]
+  .sort((a, b) => a.localeCompare(b, undefined, { numeric: true })).map((v) => [v, formatSapPeriodLabel(v, field)]);
 
 /** A width or height set by the user; 'auto' and nothing mean the standard size. */
 const chosenSize = (...values) => values.find((v) => v === 'auto' || Number(v) > 0) ?? 'auto';
@@ -94,7 +92,7 @@ const GeneratedDashboardsView = ({
   generatedDashboards = [],
   modelAnalyses = {},
   onBackToCompose,
-  onUpdateDashboards = null,
+  onEditsSaved = null, // (edits) => void: kept by the workspace, so they survive going back to the AI steps
   onSaveDashboard = null, // (view) => void: `view` is what this component holds beside the dashboards
   onOpenSaved = null,
   initialView = {},
@@ -110,30 +108,11 @@ const GeneratedDashboardsView = ({
   const [linkedSelections, setLinkedSelections] = useState(initialView.linkedSelections || {});
   const [showBlueprint, setShowBlueprint] = useState(false);
   const [isExporting, setIsExporting] = useState(false);
-  const [editingWidget, setEditingWidget] = useState(null); // { kw, scoredKpi }
-  const [localKpiOverrides, setLocalKpiOverrides] = useState(initialView.edits?.localKpiOverrides || {});
-  const [editingChart, setEditingChart] = useState(null); // { widget_id, draft }
-  const [localChartOverrides, setLocalChartOverrides] = useState(initialView.edits?.localChartOverrides || {});
-  const [chartOrderByDash, setChartOrderByDash] = useState(initialView.edits?.chartOrderByDash || {});
-  const [chartSizesByDash, setChartSizesByDash] = useState(initialView.edits?.chartSizesByDash || {});
-  const [removedChartIdsByDash, setRemovedChartIdsByDash] = useState(initialView.edits?.removedChartIdsByDash || {});
-  const [addedChartsByDash, setAddedChartsByDash] = useState(initialView.edits?.addedChartsByDash || {});
-  const [savedSnapshot, setSavedSnapshot] = useState({
-    localChartOverrides: {},
-    localKpiOverrides: {},
-    chartOrderByDash: {},
-    chartSizesByDash: {},
-    removedChartIdsByDash: {},
-    addedChartsByDash: {},
-    localFilterOverridesByDash: {},
-    ...initialView.edits,
-  });
-  const [localFilterOverridesByDash, setLocalFilterOverridesByDash] = useState(initialView.edits?.localFilterOverridesByDash || {});
-  const [editingDashFilter, setEditingDashFilter] = useState(null);
+  const [history, setHistory] = useState(() => startHistory(initialView.edits));
+  const [savedEdits, setSavedEdits] = useState(history.now);
+  const [editing, setEditing] = useState(null); // { kind: 'chart' | 'kpi' | 'filter', id, draft, added }
 
-  const addedModelIds = useMemo(() => Object.keys(modelAnalyses), [modelAnalyses]);
-  const COLOR_SWATCHES = [CY_COLOR, '#16865B', '#D99A32', '#D14352', '#6366F1', '#0D9488', '#0B2545'];
-
+  const addedModelIds = Object.keys(modelAnalyses);
   const getAnalysisForModel = (modelId) => {
     if (!modelId) return Object.values(modelAnalyses)[0];
     if (modelAnalyses[modelId]) return modelAnalyses[modelId];
@@ -141,21 +120,25 @@ const GeneratedDashboardsView = ({
     return k ? modelAnalyses[k] : Object.values(modelAnalyses)[0];
   };
 
-  const activeDash = generatedDashboards[activeIdx] || generatedDashboards[0];
+  const generatedDash = generatedDashboards[activeIdx] || generatedDashboards[0];
+  const dashId = generatedDash?.dashboard_id;
+  const modelOf = (id) => getAnalysisForModel(id)?.classified_model;
+  const committedDash = applyEdits(generatedDash, history.now);
+  // While a panel is open the dashboard already shows what is being edited.
+  const activeDash = editing ? applyEdits(generatedDash, withDraft(history.now, editing, { dashId, ids: editing.ids, modelOf })) : committedDash;
   const primaryModelId = activeDash?.source_models?.[0] || '';
   const primaryAnalysis = getAnalysisForModel(primaryModelId);
-  const activeModelLabels = useMemo(() => {
+  const activeModelLabels = (() => {
     const ids = activeDash?.source_models || [];
-    const labels = ids.map((id) => resolveModelDisplayName(getAnalysisForModel(id)));
+    const labels = ids.map((id) => modelLabel(getAnalysisForModel(id), id));
     return Array.from(new Set(labels)).filter(Boolean);
-  }, [activeDash, modelAnalyses]); // eslint-disable-line react-hooks/exhaustive-deps
+  })();
+  const severalModels = (activeDash?.source_models || []).length > 1;
+  const sourceName = (modelId) => modelLabel(getAnalysisForModel(modelId), modelId);
 
-  const sem = useMemo(
-    () => resolveModelSemantics(primaryAnalysis?.classified_model, { kpis: [] }),
-    [primaryAnalysis],
-  );
-  const allPrimaryRows = useMemo(() => sampleRowsOf(primaryAnalysis), [primaryAnalysis]);
-  const filterSlots = useMemo(() => {
+  const sem = resolveModelSemantics(primaryAnalysis?.classified_model, { kpis: [] });
+  const allPrimaryRows = sampleRowsOf(primaryAnalysis);
+  const filterSlots = (() => {
     const dims = (primaryAnalysis?.classified_model?.dimensions || []).filter((d) => !d.is_hidden);
     const seenFields = new Set();
     const seenLabels = new Set();
@@ -192,7 +175,7 @@ const GeneratedDashboardsView = ({
     // Prioritize filters with multiple distinct values first, then take up to 5
     candidates.sort((a, b) => (b.options.length > 1 ? 1 : 0) - (a.options.length > 1 ? 1 : 0));
     return candidates.slice(0, 5);
-  }, [allPrimaryRows, primaryAnalysis]);
+  })();
 
   const extractGranularVal = (rawVal, gran) => {
     if (rawVal === null || rawVal === undefined) return '';
@@ -215,18 +198,17 @@ const GeneratedDashboardsView = ({
     return s;
   };
 
-  const acceptedFilterDefs = useMemo(() => {
+  const acceptedFilterDefs = (() => {
     const rawAccepted = activeDash?.accepted_filters || [];
     if (!rawAccepted.length) return [];
-    const dId = activeDash.dashboard_id;
-    const overrides = localFilterOverridesByDash[dId] || {};
-    const defs = rawAccepted.map((flt) => {
-      const merged = { ...flt, ...(overrides[flt.filter_id] || {}) };
+    const defs = rawAccepted.map((merged) => {
       const field = merged.derivedFromDateField || merged.technicalFieldName;
       const modelRows = merged.source_model_id
         ? sampleRowsOf(getAnalysisForModel(merged.source_model_id))
         : allPrimaryRows;
-      const raw = modelRows.map((r) => r?.[field]).filter((v) => String(v ?? '').trim() !== '');
+      const linkedRows = Object.entries(merged.linked_fields || {}).filter(([id]) => activeDash.source_models?.includes(id))
+        .flatMap(([id, f]) => sampleRowsOf(getAnalysisForModel(id)).map((r) => r?.[f]));
+      const raw = [...modelRows.map((r) => r?.[field]), ...linkedRows].filter((v) => String(v ?? '').trim() !== '');
       // Dates and periods such as 2025-03 or 2025003 are offered as months: "Mar 2025".
       const granularity = merged.derivedGranularity || (raw.length && raw.every((v) => yearMonthOf(v)) ? 'year_month' : null);
       const opts = Array.from(new Set(raw.map((v) => extractGranularVal(v, granularity)).filter((v) => v !== ''))).sort();
@@ -242,7 +224,7 @@ const GeneratedDashboardsView = ({
     // Year and month lead the filter bar, because they drive the CY vs PY comparison.
     const order = (f) => (f.grain === 'year' ? 0 : /month/.test(f.grain || '') ? 1 : 2);
     return defs.sort((a, b) => order(a) - order(b));
-  }, [activeDash, localFilterOverridesByDash, allPrimaryRows]); // eslint-disable-line react-hooks/exhaustive-deps
+  })();
 
   // A year filter picks the current year. The year before it stays available for the comparison.
   const yearFilterIds = new Set([
@@ -278,22 +260,21 @@ const GeneratedDashboardsView = ({
         if (Array.isArray(val) && val.length === 0) return true;
         if (typeof val === 'object' && !Array.isArray(val) && !val.start && !val.end) return true;
 
-        // Prevent filters from affecting unrelated models in multi-model dashboards
+        // A filter works on its own model and on the models it is linked to. Older dashboards have no links; there the same field name counts.
         const sameModel = !flt.source_model_id || !modelId || flt.source_model_id.toLowerCase() === String(modelId).toLowerCase();
-        const hasField = flt.field && (flt.field in sampleRow);
-        if (!sameModel && !hasField) return true;
-        if (!hasField) return true;
+        const field = sameModel || !flt.linked_fields ? flt.field : flt.linked_fields[modelId];
+        if (!field || !(field in sampleRow)) return true;
 
         if (flt.controlType === 'date_range' && typeof val === 'object') {
           const sDigits = String(val.start || '').replace(/\D/g, '');
           const eDigits = String(val.end || '').replace(/\D/g, '');
-          return inPeriod(row?.[flt.field], (d) => (!sDigits || d >= sDigits.slice(0, d.length)) && (!eDigits || d <= eDigits.slice(0, d.length)));
+          return inPeriod(row?.[field], (d) => (!sDigits || d >= sDigits.slice(0, d.length)) && (!eDigits || d <= eDigits.slice(0, d.length)));
         }
         if (flt.grain === 'year_month') {
-          return inPeriod(yearMonthOf(row?.[flt.field]), (d) => [val].flat().includes(d));
+          return inPeriod(yearMonthOf(row?.[field]), (d) => [val].flat().includes(d));
         }
 
-        const cellVal = extractGranularVal(row?.[flt.field], flt.derivedGranularity);
+        const cellVal = extractGranularVal(row?.[field], flt.derivedGranularity);
         if (Array.isArray(val)) return val.includes(cellVal);
         return cellVal === String(val);
       }),
@@ -311,12 +292,21 @@ const GeneratedDashboardsView = ({
     const fields = resolvePeriodFields(an?.classified_model, base);
     return { ...splitCurrentPrior(rows, fields, pickedYears), fields };
   };
+  /** The same for one widget, with its own filters and without the prior year when that is switched off. */
+  const splitForWidget = (modelId, { widget_filters: own, show_prior: showPrior }) => {
+    const split = splitForModel(modelId);
+    return { ...split, current: applyWidgetFilters(split.current, own), prior: showPrior === false ? [] : applyWidgetFilters(split.prior, own) };
+  };
   const primarySplit = splitForModel(primaryModelId);
   const shownRowCount = primarySplit.current.length + primarySplit.prior.length;
 
+  const dashSubtitle = activeDash?.subtitle ?? (severalModels ? `Sources: ${activeModelLabels.join(', ')}` : primaryAnalysis?.dashboard_profile?.subtitle || '');
   const activeLinkedCount = countLinkedSelections(linkedSelections);
 
-  const currency = detectCurrency(primarySplit.current.length ? primarySplit.current : allPrimaryRows, sem);
+  const currencyOf = (modelId) => detectCurrency(sampleRowsOf(getAnalysisForModel(modelId)), resolveModelSemantics(modelOf(modelId), { kpis: [] }));
+  // Models with different currencies: no currency for the whole page, every card shows its own.
+  const currencies = new Set((activeDash?.source_models || []).map(currencyOf));
+  const currency = currencies.size > 1 ? '' : detectCurrency(primarySplit.current.length ? primarySplit.current : allPrimaryRows, sem);
 
   const captureDashboardCanvas = async () => {
     const html2canvas = (await import('html2canvas')).default;
@@ -396,194 +386,22 @@ const GeneratedDashboardsView = ({
     }
   };
 
-  const effectiveBlueprint = (() => {
-    const baseBp = activeDash?.blueprint;
-    if (!baseBp || typeof baseBp !== 'object') return null;
-    const dId = activeDash.dashboard_id;
-    const fOverrides = localFilterOverridesByDash[dId] || {};
-    const updatedWidgets = (baseBp.widgets || []).map((w) => {
-      const chOv = localChartOverrides[w.widgetId];
-      if (chOv) {
-        const stOv = chOv.styleOverrides || {};
-        const nextTitle = chOv.title || w.displayTitle;
-        const nextMeasures = [chOv.measure || w.dataBinding?.primaryMeasure, chOv.secondary_measure ?? w.dataBinding?.secondaryMeasure].filter(Boolean);
-        const nextDims = chOv.dimensions || w.dataBinding?.selectedDimensions || [];
-        return {
-          ...w,
-          widgetName: nextTitle,
-          displayTitle: nextTitle,
-          dataBinding: {
-            ...(w.dataBinding || {}),
-            primaryMeasure: nextMeasures[0] || null,
-            secondaryMeasure: nextMeasures[1] || null,
-            selectedDimensions: nextDims,
-            aggregationMethod: chOv.aggregation || w.dataBinding?.aggregationMethod,
-          },
-          builderConfig: {
-            ...(w.builderConfig || {}),
-            chartType: chOv.chart_type || w.builderConfig?.chartType,
-            primaryMeasure: nextMeasures[0] || null,
-            secondaryMeasures: nextMeasures.slice(1),
-            dimensions: nextDims,
-            aggregation: chOv.aggregation || w.builderConfig?.aggregation,
-            legend: {
-              ...(w.builderConfig?.legend || {}),
-              visible: chOv.legend_visible ?? w.builderConfig?.legend?.visible ?? true,
-              position: chOv.legend_position || w.builderConfig?.legend?.position || 'top',
-            },
-          },
-          styling: w.styling ? {
-            ...w.styling,
-            general: {
-              ...(w.styling.general || {}),
-              ...(stOv.backgroundColor ? { chartBackgroundColor: stOv.backgroundColor } : {}),
-              ...(stOv.borderRadius !== undefined ? { borderRadius: stOv.borderRadius } : {}),
-            },
-            title: {
-              ...(w.styling.title || {}),
-              text: nextTitle,
-              ...(stOv.titleColor ? { color: stOv.titleColor } : {}),
-              ...(stOv.titleFontSize ? { fontSize: stOv.titleFontSize } : {}),
-            },
-            dataLabels: {
-              ...(w.styling.dataLabels || {}),
-              ...(stOv.dataLabelsVisible !== undefined ? { visible: stOv.dataLabelsVisible } : {}),
-            },
-            legend: {
-              ...(w.styling.legend || {}),
-              ...(stOv.legendPosition ? { position: stOv.legendPosition, visible: stOv.legendPosition !== 'none' } : {}),
-            },
-            series: (w.styling.series || []).map((s, idx) =>
-              idx === 0 && (stOv.primarySeriesColor || chOv.color)
-                ? { ...s, color: stOv.primarySeriesColor || chOv.color, borderColor: stOv.primarySeriesColor || chOv.color }
-                : s,
-            ),
-          } : w.styling,
-        };
-      }
-      const kpiOv = localKpiOverrides[w.widgetId]?.kpi;
-      if (kpiOv) {
-        return {
-          ...w,
-          widgetName: kpiOv.kpi_name || w.widgetName,
-          displayTitle: kpiOv.kpi_name || w.displayTitle,
-          dataBinding: {
-            ...(w.dataBinding || {}),
-            primaryMeasure: kpiOv.source_measure || w.dataBinding?.primaryMeasure,
-            aggregationMethod: kpiOv.aggregation || w.dataBinding?.aggregationMethod,
-            formula: kpiOv.formula ?? w.dataBinding?.formula,
-          },
-        };
-      }
-      return w;
-    });
-    const updatedFilters = (baseBp.dashboard?.globalFilters || []).map((f) =>
-      f?.filter_id && fOverrides[f.filter_id] ? { ...f, ...fOverrides[f.filter_id] } : f,
-    );
-    return {
-      ...baseBp,
-      dashboard: {
-        ...(baseBp.dashboard || {}),
-        globalFilters: updatedFilters,
-      },
-      widgets: updatedWidgets,
-    };
-  })();
+  const hasUnsavedChanges = JSON.stringify(history.now) !== JSON.stringify(savedEdits);
 
-  const handleExportBlueprint = () => {
-    const bp = effectiveBlueprint;
-    if (!bp) return;
-    const blob = new Blob([JSON.stringify(bp, null, 2)], { type: 'application/json;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `${activeDash.dashboard_id}_sac_blueprint_v${bp.blueprintVersion || '2.0.0'}.json`;
-    a.click();
-    URL.revokeObjectURL(url);
-  };
-
-  const hasUnsavedChanges = useMemo(() => {
-    const current = {
-      localChartOverrides,
-      localKpiOverrides,
-      chartOrderByDash,
-      chartSizesByDash,
-      removedChartIdsByDash,
-      addedChartsByDash,
-      localFilterOverridesByDash,
-    };
-    return JSON.stringify(current) !== JSON.stringify(savedSnapshot);
-  }, [
-    localChartOverrides,
-    localKpiOverrides,
-    chartOrderByDash,
-    chartSizesByDash,
-    removedChartIdsByDash,
-    addedChartsByDash,
-    localFilterOverridesByDash,
-    savedSnapshot,
-  ]);
-
-  const handleToggleEditMode = () => {
-    if (!isEditMode) {
-      setIsEditMode(true);
-      return;
-    }
-    if (hasUnsavedChanges) {
-      setShowUnsavedModal(true);
-      return;
-    }
-    setEditingChart(null);
-    setEditingWidget(null);
-    setEditingDashFilter(null);
-    setIsEditMode(false);
-  };
-
-  const handleSaveAndExit = () => {
-    const nextSnapshot = {
-      localChartOverrides,
-      localKpiOverrides,
-      chartOrderByDash,
-      chartSizesByDash,
-      removedChartIdsByDash,
-      addedChartsByDash,
-      localFilterOverridesByDash,
-    };
-    if (onUpdateDashboards) {
-      onUpdateDashboards((prev) =>
-        prev.map((d) => {
-          const dId = d.dashboard_id;
-          const removed = new Set(removedChartIdsByDash[dId] || []);
-          const added = notYetIn(d.chart_widgets, addedChartsByDash[dId]);
-          const baseCharts = [...(d.chart_widgets || []).filter((cw) => !removed.has(cw.widget_id)), ...added];
-          const orderedCharts = inChosenOrder(baseCharts, chartOrderByDash[dId]);
-          const updatedCharts = orderedCharts.map((cw) => {
-            const ov = localChartOverrides[cw.widget_id];
-            const sz = chartSizesByDash[dId]?.[cw.widget_id];
-            return {
-              ...cw,
-              ...(sz ? { colSpan: sz.colSpan, height: sz.height } : {}),
-              chart: ov ? { ...cw.chart, ...ov } : cw.chart,
-            };
-          });
-          const updatedKpis = (d.kpi_widgets || []).map((kw) => {
-            const kov = localKpiOverrides[kw.widget_id];
-            return kov ? { ...kw, kpi: kov.kpi || kw.kpi } : kw;
-          });
-          const fOv = localFilterOverridesByDash[dId] || {};
-          const updatedFilters = (d.accepted_filters || []).map((f) =>
-            fOv[f.filter_id] ? { ...f, ...fOv[f.filter_id] } : f,
-          );
-          return { ...d, chart_widgets: updatedCharts, kpi_widgets: updatedKpis, accepted_filters: updatedFilters };
-        }),
-      );
-    }
-    setSavedSnapshot(nextSnapshot);
-    setEditingChart(null);
-    setEditingWidget(null);
-    setEditingDashFilter(null);
+  const leaveEditMode = () => {
+    setEditing(null);
     setShowUnsavedModal(false);
     setIsEditMode(false);
+  };
+  const handleToggleEditMode = () => {
+    if (!isEditMode) setIsEditMode(true);
+    else if (hasUnsavedChanges) setShowUnsavedModal(true);
+    else leaveEditMode();
+  };
+  const handleSaveAndExit = () => {
+    onEditsSaved?.(history.now);
+    setSavedEdits(history.now);
+    leaveEditMode();
   };
 
   const handleSaveDashboard = () => {
@@ -593,25 +411,13 @@ const GeneratedDashboardsView = ({
       activeFilters,
       linkedSelections,
       generatedAt: generatedAt.toISOString(),
-      edits: {
-        localChartOverrides, localKpiOverrides, chartOrderByDash, chartSizesByDash, removedChartIdsByDash, addedChartsByDash, localFilterOverridesByDash,
-      },
+      edits: history.now,
     });
   };
 
   const handleDiscardAndExit = () => {
-    setLocalChartOverrides(savedSnapshot.localChartOverrides || {});
-    setLocalKpiOverrides(savedSnapshot.localKpiOverrides || {});
-    setChartOrderByDash(savedSnapshot.chartOrderByDash || {});
-    setChartSizesByDash(savedSnapshot.chartSizesByDash || {});
-    setRemovedChartIdsByDash(savedSnapshot.removedChartIdsByDash || {});
-    setAddedChartsByDash(savedSnapshot.addedChartsByDash || {});
-    setLocalFilterOverridesByDash(savedSnapshot.localFilterOverridesByDash || {});
-    setEditingChart(null);
-    setEditingWidget(null);
-    setEditingDashFilter(null);
-    setShowUnsavedModal(false);
-    setIsEditMode(false);
+    setHistory(startHistory(savedEdits));
+    leaveEditMode();
   };
 
   const handleContinueEditing = () => {
@@ -632,112 +438,105 @@ const GeneratedDashboardsView = ({
     values.map((v) => (timeGrain(field, v) === 'month' && monthOf(v) ? MONTHS[monthOf(v) - 1] : v)),
   )).join(', ');
 
-  const openChartEditor = (cw) => {
-    if (!isEditMode) return;
-    const ch = { ...cw.chart, ...localChartOverrides[cw.widget_id] };
-    const sz = chartSizesByDash[activeDash?.dashboard_id]?.[cw.widget_id] || {};
-    const curIndex = visibleCharts.findIndex((item) => item.widget_id === cw.widget_id);
-    const look = lookOf(ch);
-    setEditingChart({
-      widget_id: cw.widget_id,
-      draft: {
-        title: buildChartModel(cw).title || '',
-        source_model_id: ch.source_model_id ?? cw.source_model_id ?? addedModelIds[0] ?? '',
-        chart_type: ch.chart_type ?? 'bar_column',
-        measure: ch.measure ?? '',
-        secondary_measure: ch.secondary_measure ?? '',
-        dimension: ch.dimensions?.[0] || '',
-        dimension2: ch.dimensions?.[1] || '',
-        aggregation: ch.aggregation ?? 'SUM',
-        aggregation_chosen: Boolean(ch.aggregation_chosen),
-        rankMode: ch.rankMode ?? 'all',
-        colSpan: chosenSize(sz.colSpan, cw.colSpan),
-        height: chosenSize(sz.height, cw.height),
-        position: curIndex >= 0 ? curIndex + 1 : 1,
-        color: ch.color || null,
-        backgroundColor: look.backgroundColor,
-        titleColor: look.titleColor,
-        titleFontSize: look.titleFontSize,
-        borderRadius: look.borderRadius,
-        dataLabelsVisible: look.dataLabelsVisible,
-        legendPosition: look.legendPosition,
-      },
+  const visibleCharts = activeDash?.chart_widgets || [];
+  const idsOf = (kind) => (committedDash?.[kind === 'chart' ? 'chart_widgets' : 'kpi_widgets'] || []).map((w) => w.widget_id);
+
+  const openEditor = (kind, item, added = null) => {
+    const ids = kind === 'filter' ? [] : [...idsOf(kind), ...(added ? [item.widget_id] : [])];
+    const position = ids.indexOf(item.widget_id) + 1;
+    const draft = kind === 'chart' ? chartDraft(item, { title: added ? item.chart.title : buildChartModel(item).title, look: lookOf(item.chart), position })
+      : kind === 'kpi' ? kpiDraft(item, { position }) : filterDraft({ source_model_id: primaryModelId, ...item });
+    setEditing({ kind, id: kind === 'filter' ? item.filter_id : item.widget_id, draft, added, ids, kpi: item.kpi });
+  };
+  const closeEditor = () => setEditing(null);
+  const applyEditor = () => {
+    setHistory((h) => change(h, withDraft(h.now, editing, { dashId, ids: editing.ids, modelOf })));
+    closeEditor();
+  };
+  const edit = (next) => setHistory((h) => change(h, next(h.now)));
+  const removeEdited = () => {
+    const { kind, id, added } = editing;
+    if (!added) {
+      edit((e) => {
+        if (kind === 'filter') return put(e, 'localFilterOverridesByDash', dashId, { ...(e.localFilterOverridesByDash[dashId] || {}), [id]: { removed: true } });
+        const key = kind === 'chart' ? 'removedChartIdsByDash' : 'removedKpiIdsByDash';
+        return put(e, key, dashId, [...(e[key][dashId] || []), id]);
+      });
+    }
+    closeEditor();
+  };
+  // Back to what was generated, including changes saved earlier.
+  const resetEdited = () => {
+    const { kind, id } = editing;
+    const drop = (map = {}) => Object.fromEntries(Object.entries(map).filter(([k]) => k !== id));
+    edit((e) => {
+      if (kind === 'chart') return { ...put(e, 'chartSizesByDash', dashId, drop(e.chartSizesByDash[dashId])), localChartOverrides: drop(e.localChartOverrides) };
+      if (kind === 'kpi') return { ...e, localKpiOverrides: drop(e.localKpiOverrides) };
+      return put(e, 'localFilterOverridesByDash', dashId, drop(e.localFilterOverridesByDash[dashId]));
     });
+    closeEditor();
   };
-
-  const handleResizeChart = (widgetId, sizePatch) => {
-    if (!isEditMode || !activeDash) return;
-    const dId = activeDash.dashboard_id;
-    setChartSizesByDash((prev) => ({
-      ...prev,
-      [dId]: {
-        ...(prev[dId] || {}),
-        [widgetId]: { ...(prev[dId]?.[widgetId] || {}), ...sizePatch },
-      },
-    }));
+  const addWidget = (kind, from = null) => {
+    const taken = [history.now.addedChartsByDash, history.now.addedKpisByDash, history.now.addedFiltersByDash].flatMap((m) => m[dashId] || []).map((w) => w.widget_id || w.filter_id);
+    let n = 1;
+    while (taken.includes(`custom_${kind}_${n}`)) n += 1;
+    const id = `custom_${kind}_${n}`;
+    const modelId = from?.source_model_id || primaryModelId;
+    const cm = modelOf(modelId);
+    const measure = usableMeasures(cm)[0];
+    const dimension = visibleDimensions(cm)[0]?.technical_name;
+    if (kind === 'filter') {
+      const used = new Set(acceptedFilterDefs.map((f) => f.field));
+      const dim = visibleDimensions(cm).find((d) => !used.has(d.technical_name)) || visibleDimensions(cm)[0];
+      const base = { filter_id: id, source_model_id: modelId, technicalFieldName: dim?.technical_name, displayLabel: dim?.label || dim?.technical_name, controlType: 'multi_select_dropdown', selectionMode: 'multi', enabled: true };
+      const added = { ...base, linked_fields: linksFor(base) };
+      openEditor(kind, added, added);
+      return;
+    }
+    const widget = { widget_id: id, kind, source_model_id: modelId };
+    if (kind === 'kpi') {
+      widget.kpi = from ? { ...from.kpi, kpi_id: id } : {
+        kpi_id: id, kpi_name: measure ? businessLabel(measure.technical_name, measure) : 'New KPI', source_measure: measure?.technical_name, source_measures: [measure?.technical_name],
+        aggregation: measure?.calculation?.mode || 'SUM', formula: measure?.calculation?.formula || null, currency_field: measure?.currency_field || null, unit: measure?.unit || null,
+        format_hint: { currency: 'currency', ratio: 'percent', duration: 'duration' }[measure?.semantic_type] || 'number',
+      };
+    } else {
+      widget.chart = from ? { ...from.chart, chart_id: id, story_layer: 'supporting' } : {
+        chart_id: id, chart_type: 'bar_column', measure: measure?.technical_name || '', secondary_measure: null, dimensions: dimension ? [dimension] : [], aggregation: measure?.calculation?.mode || 'SUM',
+        title: titleForFields({ measure: measure?.technical_name, dimensions: [dimension].filter(Boolean) }, cm),
+      };
+    }
+    openEditor(kind, widget, widget);
   };
-
-  const handleRemoveChart = (widgetId) => {
-    if (!isEditMode || !activeDash) return;
-    const dId = activeDash.dashboard_id;
-    setRemovedChartIdsByDash((prev) => ({
-      ...prev,
-      [dId]: [...new Set([...(prev[dId] || []), widgetId])],
-    }));
+  const duplicateEdited = () => {
+    const { kind, id } = editing;
+    const source = (kind === 'chart' ? activeDash.chart_widgets : activeDash.kpi_widgets).find((w) => w.widget_id === id);
+    applyEditor();
+    addWidget(kind, source);
   };
-
-  const handleAddChart = () => {
-    if (!isEditMode || !activeDash) return;
-    const dId = activeDash.dashboard_id;
-    const srcId = activeDash.source_models?.[0] || addedModelIds[0] || '';
-    const cm = getAnalysisForModel(srcId)?.classified_model;
-    const firstMeas = (cm?.measures || []).find((m) => !m.is_hidden && m.calculation?.mode !== 'NONE')?.technical_name || '';
-    const firstDim = visibleDimensions(cm)[0]?.technical_name || '';
-    const newId = `custom_widget_${Date.now()}`;
-    const newWidget = {
-      widget_id: newId,
-      source_model_id: srcId,
-      chart: {
-        chart_id: newId,
-        chart_type: 'bar_column',
-        sac_display_name: 'Bar / Column',
-        title: resolveBusinessChartTitle({ chart_type: 'bar_column', measure: firstMeas, dimensions: firstDim ? [firstDim] : [] }, cm) || 'New Custom Chart',
-        measure: firstMeas,
-        secondary_measure: null,
-        dimensions: firstDim ? [firstDim] : [],
-        aggregation: 'SUM',
-      },
-    };
-    setAddedChartsByDash((prev) => ({
-      ...prev,
-      [dId]: [...(prev[dId] || []), newWidget],
-    }));
-  };
-
-  const visibleCharts = (() => {
-    if (!activeDash) return [];
-    const dId = activeDash.dashboard_id;
-    const removed = new Set(removedChartIdsByDash[dId] || []);
-    const added = notYetIn(activeDash.chart_widgets, addedChartsByDash[dId]);
-    const combined = [...(activeDash.chart_widgets || []).filter((cw) => !removed.has(cw.widget_id)), ...added];
-    return inChosenOrder(combined, chartOrderByDash[dId]);
-  })();
+  /** The fields of the other models a filter works on as well. */
+  function linksFor(filter) {
+    const from = getAnalysisForModel(filter.source_model_id);
+    return Object.fromEntries(addedModelIds.filter((id) => id !== filter.source_model_id)
+      .map((id) => [id, matchingField(filter, from, getAnalysisForModel(id))]).filter(([, f]) => f));
+  }
 
   /** Everything needed to draw one chart, shared by the screen and the PowerPoint export. */
   const buildChartModel = (cw, slot = 'supporting') => {
-    const ov = localChartOverrides[cw.widget_id] || {};
-    const ch = { ...cw.chart, ...ov };
-    const sourceId = ch.source_model_id || cw.source_model_id;
+    const { chart: ch, source_model_id: sourceId } = cw;
     const mAn = getAnalysisForModel(sourceId);
-    const split = splitForModel(sourceId);
+    const split = splitForWidget(sourceId, ch);
     const rows = split.current;
-    const title = ov.title !== undefined ? ch.title : resolveBusinessChartTitle(ch, mAn?.classified_model);
+    const title = ch.title_set ? ch.title : resolveBusinessChartTitle(ch, mAn?.classified_model);
     const currencyCode = detectCurrency(rows, resolveModelSemantics(mAn?.classified_model, { kpis: [] }));
     const dim = ch.dimensions?.[0];
-    const meas = ch.measure;
     const fields = Object.fromEntries((mAn?.classified_model?.fields || []).map((f) => [f.technical_name, f]));
-    const base = { cw, ov, ch, mAn, split, rows, title, currencyCode, dim, meas, fields };
+    // A formula is drawn like a measure of the model.
+    if (ch.formula) fields[FORMULA_MEASURE] = formulaField({ formula: ch.formula, label: ch.formula_label, format: ch.formula_format }, mAn?.classified_model?.fields || []);
+    const meas = ch.formula ? FORMULA_MEASURE : ch.measure;
+    const base = { cw, ch, mAn, split, rows, title, currencyCode, dim, meas, fields };
 
+    if (fields[FORMULA_MEASURE]?.formulaError) return { ...base, kind: 'empty', message: fields[FORMULA_MEASURE].formulaError };
     const spec = meas ? resolveChartSeriesAggregation(meas, fields[meas], ch) : null;
     const blocked = !rows.length || !meas || (ch.chart_type !== 'table' && spec.mode === 'UNVERIFIED');
     if (blocked) {
@@ -776,21 +575,24 @@ const GeneratedDashboardsView = ({
     // A second dimension counts when both have several members in the model; a filter must not change the chart type.
     const several = (f) => new Set(sampleRowsOf(mAn).map((r) => r?.[f])).size > 1;
     const dim2 = [ch.dimensions?.[1]].find((f) => f && f !== dim && fields[f] && several(f) && several(dim)) || null;
-    const formatOf = (field) => resolveMeasureFormatSpec(
+    const formatOf = (field) => ({ ...(field === meas ? ch.number_format : null), ...resolveMeasureFormatSpec(
       field, fields[field], /\*\s*100\b/.test(fields[field]?.calculation?.formula || '') ? { ...ch, format_hint: 'percent' } : ch, currencyCode,
-    );
+    ) });
     const fmt = formatOf(meas);
     // Only totals can be shown as shares of a whole or stacked on each other.
-    const isTotal = (field) => ['SUM', 'COUNT'].includes(resolveChartSeriesAggregation(field, fields[field], ch).mode);
+    const isTotal = (field) => {
+      const { mode, additive } = resolveChartSeriesAggregation(field, fields[field], ch);
+      return ['SUM', 'COUNT'].includes(mode) || Boolean(additive);
+    };
     // A measure that is also a KPI keeps the KPI's name and its view on whether a rise is good.
     const kpiOn = (field) => (activeDash.kpi_widgets || [])
       .find((kw) => kw.source_model_id === sourceId && kw.kpi?.source_measure === field && !kw.kpi.formula)?.kpi;
     const nameOf = (field) => kpiOn(field)?.kpi_name || businessLabel(field, fields[field]);
     const measLabel = nameOf(meas);
     const growthOptions = { isPercentMetric: fmt.kind === 'percent' };
-    const view = aggregate && buildChartView({
-      split, dimension: dim, aggregate, name: measLabel, growthOptions, rank: ch.rankMode || 'all', limit: ['scatterplot', 'bubble'].includes(type) ? 12 : 5,
-    });
+    const view = aggregate && sortChartView(buildChartView({
+      split, dimension: dim, aggregate, name: measLabel, growthOptions, rank: ch.rankMode || 'all', rankCount: ch.rankCount || 5, limit: ['scatterplot', 'bubble'].includes(type) ? 12 : 5,
+    }), ch.sortBy);
 
     // Without what it needs (a second dimension or measure, totals), a chart falls back to bars or a trend.
     const plainKind = () => {
@@ -860,7 +662,7 @@ const GeneratedDashboardsView = ({
     }[kind] || '';
     const cutNote = kind !== 'waterfall' && view && view.total > view.shown ? `${ch.rankMode === 'bottom5' ? 'Bottom' : 'Top'} ${view.shown} of ${view.total}` : '';
     return {
-      ...base, kind, type, style, pair, view, extra, fmt, measLabel, growthOptions, secMeas, second, aggregateBy,
+      ...base, kind, type, style, pair, view, extra, fmt, measLabel, growthOptions, secMeas, second, aggregateBy, formatOf, isTotal,
       note: [{ AVG: 'Average per record', MIN: 'Lowest record', MAX: 'Highest record' }[ch.aggregation_chosen && spec.mode], shownNote, kind === 'bullet' ? '' : unit, kind === 'heatmap' ? '' : cutNote].filter(Boolean).join(' · '),
     };
   };
@@ -873,13 +675,13 @@ const GeneratedDashboardsView = ({
   /** Largest five slices plus the rest, with share and growth. */
   const donutSlices = (model) => {
     const { split, dim, ch, fields, meas, measLabel, growthOptions } = model;
-    const { mode } = resolveChartSeriesAggregation(meas, fields[meas], ch);
+    const { mode, additive } = resolveChartSeriesAggregation(meas, fields[meas], ch);
     const full = buildChartView({ split, dimension: dim, aggregate: model.aggregateBy(meas), limit: Infinity, name: measLabel, growthOptions });
     const items = full.labels.map((name, i) => ({
       name, value: full.current[i] ?? 0, prior: full.prior[i] ?? 0, raw: full.rawValues[i], growth: full.growth[i],
     }));
     let slices = items.filter((it) => it.value > 0);
-    if (slices.length > 6 && mode === 'SUM') {
+    if (slices.length > 6 && (mode === 'SUM' || additive)) {
       const rest = slices.slice(5);
       const add = (key) => rest.reduce((a, r) => a + r[key], 0);
       const other = buildKpiView({
@@ -898,8 +700,7 @@ const GeneratedDashboardsView = ({
     const chartColor = ch.color || CY_COLOR;
     const look = lookOf(ch);
     const canCrossFilter = Boolean(dim);
-    const sizeCfg = chartSizesByDash[activeDash.dashboard_id]?.[cw.widget_id] || {};
-    const ownHeight = sizeOrNull(sizeCfg.height, cw.height);
+    const ownHeight = sizeOrNull(cw.height);
     const chartHeight = ownHeight ?? (defaultColSpan >= 5 ? 262 : 222);
     const rankMode = ch.rankMode || 'all';
 
@@ -908,7 +709,7 @@ const GeneratedDashboardsView = ({
         type="button"
         onClick={(e) => {
           e.stopPropagation();
-          openChartEditor(cw);
+          openEditor('chart', cw);
         }}
         title="Edit chart configuration"
         aria-label={`Edit ${ch.title || 'chart'}`}
@@ -932,6 +733,7 @@ const GeneratedDashboardsView = ({
 
     const cardProps = {
       title: displayTitle,
+      subtitle: [ch.card_subtitle, severalModels && sourceName(cw.source_model_id)].filter(Boolean).join(' · '),
       look,
       height: chartHeight,
       // Outside edit mode the rows share the free height, so the whole page fits the window.
@@ -959,7 +761,7 @@ const GeneratedDashboardsView = ({
         ranked: buildRankedComparison, columns: buildColumnComparison, trend: buildTrendComparison, combo: buildMeasureCombo,
       }[model.kind];
       const labelFmts = second ? [fmt, second.fmt] : [fmt, fmt];
-      const option = scaleOption(withDataLabels(build(view, opts), look.dataLabelsVisible, labelFmts), scale);
+      const option = scaleOption(withAxes(withDataLabels(build(view, opts), look.dataLabelsVisible, labelFmts), look), scale);
       return (
         <ChartCard
           key={cw.widget_id}
@@ -996,7 +798,7 @@ const GeneratedDashboardsView = ({
           sacType={model.type}
           legend={legend}
           minHeight={model.kind === 'heatmap' ? Math.round((model.extra.rows.length * 28 + 26) * scale.text) : undefined}
-          option={scaleOption(model.kind === 'scatter' ? option : withDataLabels(option, look.dataLabelsVisible, [fmt]), scale)}
+          option={scaleOption(withAxes(model.kind === 'scatter' ? option : withDataLabels(option, look.dataLabelsVisible, [fmt]), look), scale)}
           onChartClick={canCrossFilter ? (p) => {
             const picked = raws(p);
             if (picked?.length) toggleLinkedCategory(clickDim, picked);
@@ -1038,59 +840,44 @@ const GeneratedDashboardsView = ({
       const { secMeas } = model;
       const maxDimCols = defaultColSpan <= 4 ? 1 : 2;
       const tableDims = (ch.dimensions || []).slice(0, maxDimCols);
-      const isAdditive = (ch.aggregation || 'SUM').toUpperCase() === 'SUM';
       const fieldMetaMap = fieldMetaMapChart;
-      const labelFor = (f) => fieldMetaMap[f]?.label && !/^[A-Z0-9_]+$/i.test(fieldMetaMap[f].label)
+      const labelFor = (f) => (f === FORMULA_MEASURE || (fieldMetaMap[f]?.label && !/^[A-Z0-9_]+$/i.test(fieldMetaMap[f].label))
         ? fieldMetaMap[f].label
-        : humanizeTechnicalField(f);
-
-      let tableRows = rows;
-      let totalMeas = 0;
+        : humanizeTechnicalField(f));
+      const valueOf = model.aggregateBy(meas);
+      const secondOf = secMeas && model.aggregateBy(secMeas);
+      const isAdditive = model.isTotal(meas);
       const hasYoY = split.prior.length > 0;
-
-      if (tableDims.length > 0 && isAdditive) {
-        const groupedMap = new Map();
-        rows.forEach((r) => {
-          const key = tableDims.map((d) => String(r[d] ?? '—')).join(' | ');
-          if (!groupedMap.has(key)) groupedMap.set(key, []);
-          groupedMap.get(key).push(r);
-        });
-        totalMeas = sumField(rows, meas);
-        tableRows = Array.from(groupedMap.values()).map((bucket) => {
-          const out = {};
-          tableDims.forEach((d) => { out[d] = bucket[0]?.[d] ?? '—'; });
-          out[meas] = sumField(bucket, meas);
-          if (secMeas) out[secMeas] = sumField(bucket, secMeas);
-          out.__sharePct = totalMeas !== 0 ? (out[meas] / totalMeas) * 100 : 0;
-          if (hasYoY) {
-            const key = tableDims.map((d) => String(bucket[0]?.[d] ?? '—')).join(' | ');
-            const priorRows = split.prior.filter((r) => tableDims.map((d) => String(r[d] ?? '—')).join(' | ') === key);
-            out.__yoyPct = growth(displayTitle, out[meas], sumField(priorRows, meas)).pct;
-          }
-          return out;
-        });
-      }
-
-      if (rankMode === 'top5') {
-        tableRows = [...tableRows].sort((a, b) => (Number(b?.[meas]) || 0) - (Number(a?.[meas]) || 0)).slice(0, 5);
-      } else if (rankMode === 'bottom5') {
-        tableRows = [...tableRows].sort((a, b) => (Number(a?.[meas]) || 0) - (Number(b?.[meas]) || 0)).slice(0, 5);
-      } else {
-        tableRows = [...tableRows].sort((a, b) => (Number(b?.[meas]) || 0) - (Number(a?.[meas]) || 0)).slice(0, 10);
-      }
-
-      if (tableDims.length > 0 && isAdditive && tableRows.length > 1) {
-        const totalRow = { __isTotal: true };
-        tableDims.forEach((d, i) => { totalRow[d] = i === 0 ? 'Total' : ''; });
-        totalRow[meas] = tableRows.reduce((s, r) => s + (Number(r[meas]) || 0), 0);
-        if (secMeas) totalRow[secMeas] = tableRows.reduce((s, r) => s + (Number(r[secMeas]) || 0), 0);
-        totalRow.__sharePct = totalMeas !== 0 ? (totalRow[meas] / totalMeas) * 100 : 100;
-        tableRows = [...tableRows, totalRow];
+      const keyOf = (r) => tableDims.map((d) => String(r[d] ?? '—')).join(' | ');
+      const groupRows = (list) => {
+        const map = new Map();
+        list.forEach((r) => map.set(keyOf(r), [...(map.get(keyOf(r)) || []), r]));
+        return map;
+      };
+      const priorGroups = groupRows(split.prior);
+      const totalMeas = valueOf?.(rows) ?? 0;
+      const line = (bucket, prior) => ({
+        [meas]: valueOf?.(bucket) ?? null,
+        ...(secMeas ? { [secMeas]: secondOf(bucket) } : {}),
+        ...(isAdditive && totalMeas ? { __sharePct: (valueOf(bucket) / totalMeas) * 100 } : {}),
+        ...(hasYoY ? { __yoyPct: growth(displayTitle, valueOf?.(bucket), prior?.length ? valueOf?.(prior) : null, model.growthOptions).pct } : {}),
+      });
+      const byName = (a, b) => String(a[tableDims[0]]).localeCompare(String(b[tableDims[0]]), undefined, { numeric: true });
+      const all = [...groupRows(rows)].map(([key, bucket]) => ({ ...Object.fromEntries(tableDims.map((d) => [d, bucket[0]?.[d] ?? '—'])), ...line(bucket, priorGroups.get(key)) }));
+      const highest = (a, b) => (b[meas] ?? -Infinity) - (a[meas] ?? -Infinity);
+      const tableRows = all.sort((a, b) => (rankMode === 'bottom5' ? -1 : 1) * highest(a, b)).slice(0, rankMode === 'all' ? 10 : ch.rankCount || 5);
+      const order = { value_asc: (a, b) => -highest(a, b), name_asc: byName, name_desc: (a, b) => -byName(a, b) }[ch.sortBy];
+      if (order) tableRows.sort(order);
+      if (tableDims.length > 0 && tableRows.length > 1) {
+        // The last line is calculated from the records behind the lines shown, so a ratio is right there as well.
+        const shown = new Set(tableRows.map(keyOf));
+        const behind = (list) => list.filter((r) => shown.has(keyOf(r)));
+        tableRows.push({ __isTotal: true, ...Object.fromEntries(tableDims.map((d, i) => [d, i === 0 ? 'Total' : ''])), ...line(behind(rows), behind(split.prior)) });
       }
 
       const showSecInTable = Boolean(secMeas && defaultColSpan >= 6);
       const showShareInTable = Boolean(tableDims.length > 0 && isAdditive);
-      const showYoyInTable = Boolean(hasYoY && tableDims.length > 0 && isAdditive && (defaultColSpan >= 6 || !showSecInTable));
+      const showYoyInTable = Boolean(hasYoY && tableDims.length > 0 && (defaultColSpan >= 6 || !showSecInTable));
 
       const cols = [
         ...tableDims.map((f) => ({ key: f, label: labelFor(f), align: 'left', numeric: false })),
@@ -1099,14 +886,14 @@ const GeneratedDashboardsView = ({
           label: labelFor(meas),
           align: 'right',
           numeric: true,
-          render: (v) => fmtCompactCurrency(v, mCrcy),
+          render: (v) => formatAxisOrTooltipValue(v, model.fmt, { includeSymbol: false }),
         },
         ...(showSecInTable ? [{
           key: secMeas,
           label: labelFor(secMeas),
           align: 'right',
           numeric: true,
-          render: (v) => fmtNumber(v, 2),
+          render: (v) => formatAxisOrTooltipValue(v, model.formatOf(secMeas), { includeSymbol: false }),
         }] : []),
         ...(showShareInTable ? [{
           key: '__sharePct',
@@ -1117,13 +904,14 @@ const GeneratedDashboardsView = ({
         }] : []),
         ...(showYoyInTable ? [{
           key: '__yoyPct',
-          label: 'YoY %',
+          label: model.fmt.kind === 'percent' ? 'YoY pp' : 'YoY %',
           align: 'right',
           numeric: true,
           render: (v) => {
+            const unit = model.fmt.kind === 'percent' ? ' pp' : '%';
             if (v === null || v === undefined || !Number.isFinite(v)) return '—';
             const cls = v > 0 ? 'pos' : v < 0 ? 'neg' : '';
-            return <span className={`sac-cond-badge ${cls}`}>{v > 0 ? '+' : ''}{Number(v).toFixed(1)}%</span>;
+            return <span className={`sac-cond-badge ${cls}`}>{v > 0 ? '+' : ''}{Number(v).toFixed(1)}{unit}</span>;
           },
         }] : []),
       ];
@@ -1145,11 +933,11 @@ const GeneratedDashboardsView = ({
 
   /** Value, prior year and growth of one KPI, shared by the screen and the PowerPoint export. */
   const buildKpiModel = (kw) => {
-    const k = localKpiOverrides[kw.widget_id]?.kpi || kw.kpi;
-    const split = splitForModel(kw.source_model_id);
+    const k = kw.kpi;
+    const split = splitForWidget(kw.source_model_id, k);
     const rows = split.current;
     const mAn = getAnalysisForModel(kw.source_model_id);
-    const mObj = (mAn?.classified_model?.measures || []).find((m) => m.technical_name === k.source_measure);
+    const mObj = k.formula_text ? formulaField({ formula: k.formula_text, label: k.kpi_name, format: k.formula_format, unit: k.unit }, mAn?.classified_model?.fields || []) : (mAn?.classified_model?.measures || []).find((m) => m.technical_name === k.source_measure);
 
     const isCurrencyMeasureName = /(ineur|inusd|ingbp|ininr|incompanycodecurrency|intransactioncurrency)$/i.test(String(k.source_measure || ''));
     const isExplicitPctFormula = Boolean(k.formula && String(k.formula).replace(/\s+/g, '').includes('*100'));
@@ -1185,16 +973,17 @@ const GeneratedDashboardsView = ({
     }
 
     const kpiCurrencyForFmt = isCurrKpi ? (kpiUnit || currency) : '';
-    const fmtKpiNum = (v) => (
+    const kind = isPct ? 'percent' : isCurrKpi ? 'currency' : 'number';
+    const fmtKpiNum = (v) => (k.number_format ? formatAxisOrTooltipValue(v, { kind, currency: kpiCurrencyForFmt, ...k.number_format }, { includeSymbol: false }) : (
       isPct
         ? `${v.toFixed(1)}%`
         : (isCurrKpi
           ? fmtCompactCurrency(v, kpiCurrencyForFmt)
           : (Math.abs(v) >= 10000 ? fmtCompactCurrency(v, '') : fmtNumber(v, Number.isInteger(v) ? 0 : 1)))
-    );
+    ));
 
     const intel = k.intelligence_decision || null;
-    const llmDir = localKpiOverrides[kw.widget_id]?.trend_direction
+    const llmDir = kw.edited?.trend_direction
       || (intel?.business_direction && intel.business_direction !== 'unclassified' ? intel.business_direction : null);
     const result = evaluateKpiWithStatus(rows, k, mObj);
     const { value, prior, growth: change } = buildKpiView({
@@ -1205,11 +994,11 @@ const GeneratedDashboardsView = ({
     });
     const hasValue = value !== null && value !== undefined;
     return {
-      kw, k, mObj, result, value, llmDir, intel,
+      kw, k, mObj, split, kind, currency: isCurrKpi ? kpiUnit : '', result, value, llmDir, intel,
       name: k.kpi_name,
       unit: isPct ? '' : kpiUnit,
       formatted: hasValue ? fmtKpiNum(value) : 'Unavailable',
-      priorText: prior === null || prior === undefined ? 'No prior year data' : `PY ${fmtKpiNum(prior)}`,
+      priorText: k.show_prior === false ? '' : prior === null || prior === undefined ? 'No prior year data' : `PY ${fmtKpiNum(prior)}`,
       change,
       // A change that rounds to zero gets a level arrow, so it never contradicts "0.0%".
       arrow: hasValue && change.label ? {
@@ -1226,10 +1015,10 @@ const GeneratedDashboardsView = ({
   };
   const layers = groupAnalyticalChartsByStoryLayer(isEditMode ? visibleCharts : visibleCharts.filter(canCalculate), {
     getChartType: (cw) => {
-      const type = localChartOverrides[cw.widget_id]?.chart_type ?? cw.chart?.chart_type ?? '';
+      const type = cw.chart?.chart_type ?? '';
       return type === 'table' ? '' : type; // the AI never suggests a table, so this one was chosen by the user
     },
-    getStoryLayer: (cw) => localChartOverrides[cw.widget_id]?.story_layer ?? cw.chart?.story_layer ?? null,
+    getStoryLayer: (cw) => cw.chart?.story_layer ?? null,
   });
   const allCharts = [...layers.primaryCharts, ...layers.supportingCharts];
   const oneRow = scale.oneRow && allCharts.length === 3;
@@ -1238,17 +1027,21 @@ const GeneratedDashboardsView = ({
   const chartDiag = layers.diagnostics;
   // Two charts next to each other are as wide as those in the top row and are drawn the same way.
   const supportSlot = supportingColumns(supportingCharts.length) <= 2 ? 5 : 4;
-  const spanOf = (cw) => sizeOrNull(chartSizesByDash[activeDash.dashboard_id]?.[cw.widget_id]?.colSpan, cw.colSpan);
+  const spanOf = (cw) => sizeOrNull(cw.colSpan);
   const ownWidths = allCharts.some(spanOf);
   const standardSpan = (cw) => 12 / (primaryCharts.includes(cw) ? primaryCharts.length : supportingColumns(supportingCharts.length));
 
   /** What each filter chip shows when nothing is picked, as in "Year: 2026 vs 2025". */
   const filterDefaultText = (flt) => {
+    // With several models, the period of the one that has data for most months.
+    const splits = (activeDash?.source_models || []).map(splitForModel).filter((x) => x.cyYear && x.cyYear === primarySplit.cyYear);
+    const monthsIn = (x) => new Set(x.current.map((r) => monthOf(r?.[x.fields?.monthField])).filter(Boolean)).size;
+    const widest = splits.reduce((a, b) => (monthsIn(b) > monthsIn(a) ? b : a), primarySplit);
     if (flt.grain === 'year' && primarySplit.cyYear) {
       return primarySplit.prior.length ? `${primarySplit.cyYear} vs ${primarySplit.cyYear - 1}` : String(primarySplit.cyYear);
     }
-    if (flt.grain === 'year_month' && primarySplit.cyYear) return `${monthRangeLabel(primarySplit, primarySplit.fields)} ${primarySplit.cyYear}`;
-    return flt.grain === 'month' ? monthRangeLabel(primarySplit, primarySplit.fields) : 'All';
+    if (flt.grain === 'year_month' && primarySplit.cyYear) return `${monthRangeLabel(widest, widest.fields)} ${primarySplit.cyYear}`;
+    return flt.grain === 'month' ? monthRangeLabel(widest, widest.fields) : 'All';
   };
   const filterOptionText = (flt, value) => (flt.grain === 'year_month' ? `${MONTHS[monthOf(value) - 1]} ${String(value).slice(0, 4)}` : flt.grain === 'month' && monthOf(value) ? MONTHS[monthOf(value) - 1] : String(value));
   const filterText = (flt) => {
@@ -1259,7 +1052,7 @@ const GeneratedDashboardsView = ({
     return list.length > 2 ? `${list.length} selected` : list.join(', ');
   };
 
-  const fieldName = (field) => businessLabel(field, (primaryAnalysis?.classified_model?.fields || []).find((f) => f.technical_name === field));
+  const fieldName = (field) => businessLabel(field, (activeDash?.source_models || []).flatMap((id) => modelOf(id)?.fields || []).find((f) => f.technical_name === field));
 
   const insightText = (() => {
     const lead = activeDash?.kpi_widgets?.length ? buildKpiModel(activeDash.kpi_widgets[0]) : null;
@@ -1281,6 +1074,70 @@ const GeneratedDashboardsView = ({
     }
     return parts.join('. ');
   })();
+
+  /** The dashboard as it is now, with every change, as a build plan for SAP Analytics Cloud. */
+  const storyBlueprint = () => {
+    const calc = (field, ch, fields) => {
+      const { mode, formula } = resolveChartSeriesAggregation(field, fields[field], ch);
+      return mode === 'FORMULA' ? { formula } : { aggregation: mode };
+    };
+    const time = (modelId, dims) => Object.fromEntries(dims.map((f) => [f, timeGrain(f, sampleRowsOf(getAnalysisForModel(modelId)).find((r) => r?.[f])?.[f])]).filter(([, g]) => g));
+    const drawnAs = ({ kind, type }) => ({
+      ranked: 'bar_column', columns: 'bar_column', heatmap: 'heat_map', scatter: 'scatterplot', stacked: type === 'stacked_area' ? type : 'stacked_bar_column',
+      trend: ['line', 'area', 'bar_column'].includes(type) ? type : 'combination_column_line', combo: type === 'stacked_bar_column' || type === 'bar_column' ? type : 'combination_column_line',
+    }[kind] || type);
+    return buildStoryBlueprint({
+      dash: { id: dashId, name: activeDash.name, subtitle: dashSubtitle },
+      models: activeDash.source_models.map((id) => ({ id, label: sourceName(id), fields: modelOf(id)?.fields || [] })),
+      kpis: activeDash.kpi_widgets.map((kw) => {
+        const m = buildKpiModel(kw);
+        const { k } = m;
+        const formula = k.formula && checkFormula(k.formula, modelOf(kw.source_model_id)?.fields || []).formula;
+        return {
+          id: kw.widget_id, title: m.name, modelId: kw.source_model_id,
+          measures: [{ field: k.source_measure, label: m.name, unit: m.kind === 'percent' ? '%' : m.unit, currency: m.currency, ...(formula ? { formula } : { aggregation: m.result.aggregationUsed || k.aggregation || 'SUM' }) }],
+          comparison: k.show_prior !== false && m.split.prior.length > 0, filters: k.widget_filters, style: k.look,
+          format: { kind: m.kind, currency: m.currency, unit: m.kind === 'percent' ? '%' : m.unit, ...k.number_format },
+        };
+      }),
+      charts: allCharts.map((cw) => {
+        const m = buildChartModel(cw, 'primary');
+        const { ch, fields, meas } = m;
+        const look = lookOf(ch);
+        const dims = ['heatmap', 'stacked', 'table', 'empty'].includes(m.kind) ? ch.dimensions || [] : (ch.dimensions || []).slice(0, 1);
+        const currencyCode = m.fmt?.kind === 'currency' ? m.currencyCode : '';
+        return {
+          id: cw.widget_id, title: m.title, subtitle: ch.card_subtitle, modelId: cw.source_model_id,
+          type: m.kind === 'empty' ? ch.chart_type : drawnAs(m),
+          measures: [meas, m.secMeas].filter(Boolean).map((f) => ({
+            field: f, label: f === FORMULA_MEASURE ? ch.formula_label : businessLabel(f, fields[f]), currency: m.formatOf?.(f).kind === 'currency' ? m.currencyCode : '', ...calc(f, ch, fields),
+          })),
+          dimensions: dims, timeDimension: time(cw.source_model_id, dims),
+          comparison: m.kind !== 'table' && Boolean(m.view?.hasPrior) && ['trend', 'ranked', 'columns', 'donut', 'waterfall'].includes(m.kind),
+          sort: m.view?.grain ? { by: 'time', direction: 'asc' } : { by: /^name/.test(ch.sortBy || '') ? 'name' : 'value', direction: /asc$/.test(ch.sortBy || '') ? 'asc' : 'desc' },
+          top: m.view && !m.view.grain && m.view.total > m.view.shown ? { direction: ch.rankMode === 'bottom5' ? 'bottom' : 'top', count: m.view.shown } : null,
+          filters: ch.widget_filters,
+          format: { kind: m.fmt?.kind, unit: m.fmt?.kind === 'percent' ? '%' : m.fmt?.unit, currency: currencyCode, ...ch.number_format },
+          style: { color: ch.color || CY_COLOR, legendPosition: look.legendPosition || 'top', gridlines: look.gridlines === false ? 'none' : 'horizontal_only', ...look },
+          span: spanOf(cw) || standardSpan(cw), height: sizeOrNull(cw.height),
+        };
+      }),
+      filters: acceptedFilterDefs.filter((f) => f.enabled !== false).map((f) => ({
+        id: f.filter_id, title: f.label, modelId: f.source_model_id || primaryModelId, field: f.field, granularity: f.grain, controlType: f.controlType,
+        selection: { single: 'single', range: 'range' }[f.selectionMode] || 'multiple',
+        linked: f.linked_fields || Object.fromEntries(activeDash.source_models.filter((id) => id !== f.source_model_id && modelOf(id)?.fields.some((x) => x.technical_name === f.field)).map((id) => [id, f.field])),
+      })),
+      createdAt: generatedAt,
+    });
+  };
+  const handleExportBlueprint = () => {
+    const url = URL.createObjectURL(new Blob([JSON.stringify(storyBlueprint(), null, 2)], { type: 'application/json;charset=utf-8' }));
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${dashId}_blueprint.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
 
   const handleExportPpt = async () => {
     setIsExporting(true);
@@ -1364,7 +1221,7 @@ const GeneratedDashboardsView = ({
           return { title: m.name, value: m.formatted, unit: m.unit, prior: m.priorText, growth: m.change.label, status: m.change.status };
         }),
         charts: [...primaryCharts.map((cw) => plain(cw, 'primary')), ...supportingCharts.map((cw) => plain(cw, supportSlot > 4 ? 'primary' : 'supporting'))],
-        subtitle: primaryAnalysis?.dashboard_profile?.subtitle || '',
+        subtitle: dashSubtitle,
         insight: insightText ? `${insightText}.` : '',
         primary_count: primaryCharts.length,
         data_label: 'Synthetic sample data, not actual business figures',
@@ -1385,12 +1242,43 @@ const GeneratedDashboardsView = ({
 
   if (!activeDash) return null;
 
+  const cellClass = (cw) => `sac-dashboard-chart-cell ${editing?.id === cw.widget_id ? 'is-editing' : ''}`;
+  const renderEditor = () => {
+    const { kind, id, draft, added } = editing;
+    const model = modelOf(draft.source_model_id);
+    const shared = {
+      draft,
+      onChange: (patch) => setEditing((prev) => prev && ({ ...prev, draft: { ...prev.draft, ...patch } })),
+      models: addedModelIds.map((m) => ({ id: m, label: sourceName(m) })),
+      modelOf,
+      rowsOf: (m) => sampleRowsOf(getAnalysisForModel(m)),
+      valuesOf: (m, field) => valuesOfField(sampleRowsOf(getAnalysisForModel(m)), field),
+      count: editing.ids.length,
+      problem: draftProblem(editing, model),
+      onApply: applyEditor,
+      onCancel: closeEditor,
+      onRemove: removeEdited,
+    };
+    const key = `${kind}-${id}`;
+    if (kind === 'filter') return <FilterEditor key={key} {...shared} onReset={added ? null : resetEdited} matchFor={linksFor} />;
+    const more = { ...shared, onReset: added ? null : resetEdited, onDuplicate: added ? null : duplicateEdited };
+    if (kind === 'kpi') {
+      const kw = activeDash.kpi_widgets.find((w) => w.widget_id === id);
+      const m = kw && buildKpiModel(kw);
+      return <KpiEditor key={key} {...more} formulaResult={m && m.value !== null ? [m.formatted, m.unit].filter(Boolean).join(' ') : ''} />;
+    }
+    const cw = visibleCharts.find((w) => w.widget_id === id);
+    const m = cw && buildChartModel(cw);
+    const total = m?.aggregateBy?.(m.meas)?.(m.rows);
+    return <ChartEditor key={key} {...more} formulaResult={Number.isFinite(total) ? [formatAxisOrTooltipValue(total, m.fmt, { includeSymbol: false }), m.fmt.kind === 'currency' ? m.currencyCode : '', 'in total'].filter(Boolean).join(' ') : ''} />;
+  };
+
   return (
     <div style={{ display: 'flex', flexDirection: 'column', flex: 1, minWidth: 0, width: '100%', height: '100%', overflow: 'hidden' }}>
       <div className="sac-shell" style={{ '--text-scale': scale.text }}>
         <DashboardHeader
           pageTitle={activeDash.name}
-          subtitle={primaryAnalysis?.dashboard_profile?.subtitle || ''}
+          subtitle={dashSubtitle}
           currency={currency}
           modelId={activeModelLabels.join(' + ')}
           isEditMode={isEditMode}
@@ -1422,8 +1310,29 @@ const GeneratedDashboardsView = ({
           </div>
         </nav>}
 
+        {isEditMode && (
+          <div className="edit-toolbar" role="toolbar" aria-label="Edit dashboard">
+            <input
+              type="text"
+              aria-label="Dashboard name"
+              value={activeDash.name}
+              onChange={(e) => edit((x) => put(x, 'dashboardSettings', dashId, { ...(x.dashboardSettings[dashId] || {}), name: e.target.value.slice(0, 80) }))}
+            />
+            {[['kpi', 'KPI'], ['chart', 'Chart'], ['filter', 'Filter']].map(([kind, text]) => (
+              <button key={kind} type="button" className="edit-btn" disabled={Boolean(editing)} onClick={() => addWidget(kind)}><Plus size={14} /> {text}</button>
+            ))}
+            <button type="button" className="edit-icon" title="Undo" aria-label="Undo" disabled={!history.past.length || Boolean(editing)} onClick={() => setHistory(undo)}><Undo2 size={16} /></button>
+            <button type="button" className="edit-icon" title="Redo" aria-label="Redo" disabled={!history.next.length || Boolean(editing)} onClick={() => setHistory(redo)}><Redo2 size={16} /></button>
+            {(() => {
+              const [k, c] = [activeDash.kpi_widgets.length, visibleCharts.length];
+              const good = k >= 5 && k <= 6 && c === 4;
+              return <span className={`edit-count ${good ? '' : 'is-off'}`}>{k} KPIs, {c} charts{good ? '' : ' (recommended: 5 to 6 KPIs, 4 charts)'}</span>;
+            })()}
+          </div>
+        )}
+
         <div className="sac-workspace-row">
-          <div className={`sac-canvas ${isEditMode ? '' : 'is-fit'}`}>
+          <div className={`sac-canvas ${isEditMode ? '' : 'is-fit'} ${isEditMode && editing ? 'has-panel' : ''}`}>
             {acceptedFilterDefs.length > 0 ? (
               <AcceptedFilterBar
                 filterDefs={acceptedFilterDefs}
@@ -1436,7 +1345,7 @@ const GeneratedDashboardsView = ({
                 isEditMode={isEditMode}
                 onEditFilter={(flt) => {
                   if (!isEditMode) return;
-                  setEditingDashFilter({ ...flt });
+                  openEditor('filter', activeDash.accepted_filters.find((f) => f.filter_id === flt.filter_id));
                 }}
                 defaultText={filterDefaultText}
                 optionText={filterOptionText}
@@ -1529,7 +1438,7 @@ const GeneratedDashboardsView = ({
               {activeDash.kpi_widgets?.length > 0 && (
                 <KPIGrid count={Math.min(7, activeDash.kpi_widgets.length)}>
                   {activeDash.kpi_widgets.map((kw) => {
-                    const { k, result: evalResult, value: displayVal, formatted, unit: kpiUnit, priorText, change, arrow, llmDir, intel, mObj } = buildKpiModel(kw);
+                    const { k, result: evalResult, value: displayVal, formatted, unit: kpiUnit, priorText, change, arrow } = buildKpiModel(kw);
                     const unavailableHint = evalResult.status === 'unverified'
                       ? evalResult.reason
                       : (evalResult.status === 'zero_denominator'
@@ -1537,8 +1446,8 @@ const GeneratedDashboardsView = ({
                         : (evalResult.status === 'invalid' ? 'Invalid measure definition' : 'Measure unavailable'));
 
                     return (
+                      <div key={kw.widget_id} className={`sac-kpi-cell ${severalModels ? 'has-source' : ''} ${editing?.id === kw.widget_id ? 'is-editing' : ''}`}>
                       <KPICard
-                        key={kw.widget_id}
                         title={k.kpi_name}
                         value={formatted}
                         unit={kpiUnit === currency ? '' : kpiUnit}
@@ -1549,18 +1458,11 @@ const GeneratedDashboardsView = ({
                         unavailable={displayVal === null}
                         unavailableHint={unavailableHint}
                         isEditMode={isEditMode}
-                        onEdit={isEditMode ? () => setEditingWidget({
-                          kw,
-                          scoredKpi: localKpiOverrides[kw.widget_id] || {
-                            kpi: k,
-                            decimal_precision: 2,
-                            trend_direction: llmDir || 'higher_is_better',
-                            comparison_logic: intel?.comparison_metric || 'Period-over-period',
-                            // The editor labels this figure as actual data, so it must come from the actual rows.
-                            actual_value: evalKpiValue(getAnalysisForModel(kw.source_model_id)?.actual_rows || [], k, mObj),
-                          },
-                        }) : null}
+                        source={severalModels ? sourceName(kw.source_model_id) : ''}
+                        look={k.look}
+                        onEdit={isEditMode ? () => openEditor('kpi', kw) : null}
                       />
+                      </div>
                     );
                   })}
                 </KPIGrid>
@@ -1568,7 +1470,7 @@ const GeneratedDashboardsView = ({
 
               {isEditMode && activeDash.kpi_widgets?.length > 0 && (() => {
                 const diagnosticItems = activeDash.kpi_widgets.map((kw) => {
-                  const k = localKpiOverrides[kw.widget_id]?.kpi || kw.kpi;
+                  const k = kw.kpi;
                   const rows = splitForModel(kw.source_model_id).current;
                   const mAn = getAnalysisForModel(kw.source_model_id);
                   const mObj = (mAn?.classified_model?.measures || []).find((m) => m.technical_name === k.source_measure);
@@ -1616,7 +1518,7 @@ const GeneratedDashboardsView = ({
                         {allCharts.map((cw) => {
                           const span = spanOf(cw) || standardSpan(cw);
                           return (
-                            <div key={cw.widget_id} className="sac-dashboard-chart-cell" style={{ '--span': span }}>
+                            <div key={cw.widget_id} className={cellClass(cw)} style={{ '--span': span }}>
                               {renderChartWidget(cw, span >= 6 ? 6 : 4)}
                             </div>
                           );
@@ -1629,7 +1531,7 @@ const GeneratedDashboardsView = ({
                         data-testid="primary-chart-row"
                       >
                         {primaryCharts.map((cw, idx) => (
-                          <div key={cw.widget_id} className="sac-dashboard-chart-cell">
+                          <div key={cw.widget_id} className={cellClass(cw)}>
                             {renderChartWidget(cw, idx === 0 ? 7 : 5)}
                           </div>
                         ))}
@@ -1642,7 +1544,7 @@ const GeneratedDashboardsView = ({
                         data-testid="supporting-chart-row"
                       >
                         {supportingCharts.map((cw) => (
-                          <div key={cw.widget_id} className="sac-dashboard-chart-cell">
+                          <div key={cw.widget_id} className={cellClass(cw)}>
                             {renderChartWidget(cw, supportSlot)}
                           </div>
                         ))}
@@ -1654,7 +1556,7 @@ const GeneratedDashboardsView = ({
                           type="button"
                           className="sac-add-chart-tile"
                           style={{ width: '100%', minHeight: '64px', flexDirection: 'row' }}
-                          onClick={handleAddChart}
+                          onClick={() => addWidget('chart')}
                         >
                           <Plus size={22} />
                           <span>Add Chart</span>
@@ -1673,668 +1575,12 @@ const GeneratedDashboardsView = ({
               )}
             </div>
           </div>
+          {isEditMode && editing && renderEditor()}
         </div>
       </div>
 
       {showBlueprint && (
-        <BlueprintViewer blueprint={effectiveBlueprint} onClose={() => setShowBlueprint(false)} />
-      )}
-
-      {isEditMode && editingWidget && (
-        <KPIEditorDrawer
-          key={editingWidget.kw.widget_id}
-          open={true}
-          scoredKpi={editingWidget.scoredKpi}
-          classifiedModel={modelAnalyses[editingWidget.kw.source_model_id]?.classified_model}
-          actualRecords={modelAnalyses[editingWidget.kw.source_model_id]?.actual_rows || []}
-          onSave={(updated) => {
-            if (!isEditMode) return;
-            setLocalKpiOverrides((prev) => ({ ...prev, [editingWidget.kw.widget_id]: updated }));
-            setEditingWidget(null);
-          }}
-          onCancel={() => setEditingWidget(null)}
-        />
-      )}
-
-      {isEditMode && editingChart && (() => {
-        const d = editingChart.draft;
-        const srcAnalysis = getAnalysisForModel(d.source_model_id);
-        const srcModel = srcAnalysis?.classified_model;
-        const srcMeasures = (srcModel?.measures || []).filter((m) => !m.is_hidden && m.calculation?.mode !== 'NONE');
-        const srcDims = visibleDimensions(srcModel);
-        const updateDraft = (patch) => setEditingChart((prev) => ({ ...prev, draft: { ...prev.draft, ...patch } }));
-        const srcFields = { measures: srcMeasures, dimensions: srcDims, rows: sampleRowsOf(srcAnalysis) };
-        const asChart = (x) => ({ chart_type: x.chart_type, measure: x.measure, secondary_measure: x.secondary_measure || null, dimensions: [...new Set([x.dimension, x.dimension2])].filter(Boolean) });
-        // Fields the type needs are filled in, and the title follows the fields until the user types one.
-        const updateFields = (patch) => {
-          const chosen = asChart({ ...d, ...patch });
-          const next = 'chart_type' in patch ? completeChart(chosen, srcFields) : chosen;
-          const before = asChart(d);
-          const sameFields = next.measure === before.measure && next.dimensions.join() === before.dimensions.join();
-          updateDraft({
-            ...patch,
-            secondary_measure: next.secondary_measure || '',
-            dimension: next.dimensions[0] || '',
-            dimension2: next.dimensions[1] || '',
-            ...(sameFields || d.titleTyped ? {} : { title: titleForFields(next, srcModel) }),
-          });
-        };
-        const typeHint = chartTypeHint(asChart(d), srcFields);
-        // A ratio is always calculated the way the data model says; only totals can be aggregated differently.
-        const additive = ['SUM', undefined].includes(srcMeasures.find((m) => m.technical_name === d.measure)?.calculation?.mode);
-
-        return (
-          <div
-            onClick={() => setEditingChart(null)}
-            style={{
-              position: 'fixed',
-              inset: 0,
-              background: 'rgba(15, 23, 42, 0.5)',
-              backdropFilter: 'blur(2px)',
-              zIndex: 1100,
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'center',
-              padding: '16px',
-            }}
-          >
-            <div
-              onClick={(e) => e.stopPropagation()}
-              style={{
-                width: '94vw',
-                maxWidth: '520px',
-                background: '#FFFFFF',
-                borderRadius: '12px',
-                boxShadow: '0 20px 44px rgba(15, 23, 42, 0.25)',
-                border: '1px solid #DCE7F3',
-                overflow: 'hidden',
-              }}
-            >
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '14px 18px', borderBottom: '1px solid #E2ECF5', background: '#F8FBFF' }}>
-                <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
-                  <h3 style={{ margin: 0, fontSize: '1rem', color: '#163A5F' }}>Edit Chart Configuration</h3>
-                  <div style={{ display: 'inline-flex', background: '#E2ECF5', borderRadius: '6px', padding: '2px' }}>
-                    {['builder', 'styling'].map((tabKey) => (
-                      <button
-                        key={tabKey}
-                        type="button"
-                        onClick={() => updateDraft({ activeTab: tabKey })}
-                        style={{
-                          border: 'none',
-                          borderRadius: '4px',
-                          padding: '4px 10px',
-                          fontSize: '0.72rem',
-                          fontWeight: 600,
-                          cursor: 'pointer',
-                          background: (d.activeTab || 'builder') === tabKey ? '#1769C2' : 'transparent',
-                          color: (d.activeTab || 'builder') === tabKey ? '#FFFFFF' : '#20364D',
-                        }}
-                      >
-                        {tabKey === 'builder' ? 'Builder' : 'Styling'}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-                <button type="button" onClick={() => setEditingChart(null)} style={{ background: 'none', border: 'none', cursor: 'pointer', color: '#64748B' }}>
-                  <X size={18} />
-                </button>
-              </div>
-
-              {(d.activeTab || 'builder') === 'styling' && (
-                <div style={{ padding: '16px 18px', display: 'flex', flexDirection: 'column', gap: '12px', maxHeight: '72vh', overflowY: 'auto' }}>
-                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px' }}>
-                    <div>
-                      <label style={{ display: 'block', fontSize: '0.75rem', fontWeight: 600, color: '#475569', marginBottom: '4px' }}>Background Color (HEX)</label>
-                      <input
-                        type="color"
-                        value={d.backgroundColor || '#FFFFFF'}
-                        onChange={(e) => updateDraft({ backgroundColor: e.target.value })}
-                        style={{ width: '100%', height: '32px', border: '1px solid #CBD5E1', borderRadius: '4px', padding: '2px', cursor: 'pointer' }}
-                      />
-                    </div>
-                    <div>
-                      <label style={{ display: 'block', fontSize: '0.75rem', fontWeight: 600, color: '#475569', marginBottom: '4px' }}>Title Color (HEX)</label>
-                      <input
-                        type="color"
-                        value={d.titleColor || '#0F2747'}
-                        onChange={(e) => updateDraft({ titleColor: e.target.value })}
-                        style={{ width: '100%', height: '32px', border: '1px solid #CBD5E1', borderRadius: '4px', padding: '2px', cursor: 'pointer' }}
-                      />
-                    </div>
-                  </div>
-                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px' }}>
-                    <div>
-                      <label style={{ display: 'block', fontSize: '0.75rem', fontWeight: 600, color: '#475569', marginBottom: '4px' }}>Title Font Size (px)</label>
-                      <select
-                        className="demo-search"
-                        style={{ width: '100%' }}
-                        value={d.titleFontSize || 14}
-                        onChange={(e) => updateDraft({ titleFontSize: Number(e.target.value) })}
-                      >
-                        <option value={12}>12px (Compact)</option>
-                        <option value={14}>14px (Standard)</option>
-                        <option value={16}>16px (Large)</option>
-                      </select>
-                    </div>
-                    <div>
-                      <label style={{ display: 'block', fontSize: '0.75rem', fontWeight: 600, color: '#475569', marginBottom: '4px' }}>Legend Position</label>
-                      <select
-                        className="demo-search"
-                        style={{ width: '100%' }}
-                        value={d.legendPosition || 'top'}
-                        onChange={(e) => updateDraft({ legendPosition: e.target.value })}
-                      >
-                        <option value="top">Top</option>
-                        <option value="bottom">Bottom</option>
-                        <option value="right">Right</option>
-                        <option value="none">Hidden</option>
-                      </select>
-                    </div>
-                  </div>
-                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px', alignItems: 'center' }}>
-                    <div>
-                      <label style={{ display: 'block', fontSize: '0.75rem', fontWeight: 600, color: '#475569', marginBottom: '4px' }}>Border Radius (px)</label>
-                      <select
-                        className="demo-search"
-                        style={{ width: '100%' }}
-                        value={d.borderRadius ?? 10}
-                        onChange={(e) => updateDraft({ borderRadius: Number(e.target.value) })}
-                      >
-                        <option value={0}>0px (Square)</option>
-                        <option value={4}>4px (Slight)</option>
-                        <option value={10}>10px (Standard)</option>
-                        <option value={18}>18px (Round)</option>
-                      </select>
-                    </div>
-                    <div>
-                      <label style={{ display: 'block', fontSize: '0.75rem', fontWeight: 600, color: '#475569', marginBottom: '4px' }}>Data Labels</label>
-                      <select
-                        className="demo-search"
-                        style={{ width: '100%' }}
-                        value={d.dataLabelsVisible === undefined ? 'auto' : d.dataLabelsVisible ? 'show' : 'hide'}
-                        onChange={(e) => updateDraft({ dataLabelsVisible: { show: true, hide: false }[e.target.value] })}
-                      >
-                        <option value="auto">Automatic</option>
-                        <option value="show">Show</option>
-                        <option value="hide">Hide</option>
-                      </select>
-                    </div>
-                  </div>
-                  <div>
-                    <label style={{ display: 'block', fontSize: '0.75rem', fontWeight: 600, color: '#475569', marginBottom: '6px' }}>Primary Series Color</label>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-                      {COLOR_SWATCHES.map((hex) => (
-                        <button
-                          key={hex}
-                          type="button"
-                          onClick={() => updateDraft({ color: hex })}
-                          aria-label={`Select color ${hex}`}
-                          style={{
-                            width: '24px',
-                            height: '24px',
-                            borderRadius: '50%',
-                            background: hex,
-                            border: (d.color || CY_COLOR) === hex ? '2px solid #0F172A' : '2px solid transparent',
-                            cursor: 'pointer',
-                          }}
-                        />
-                      ))}
-                      <input
-                        type="color"
-                        value={d.color || CY_COLOR}
-                        onChange={(e) => updateDraft({ color: e.target.value })}
-                        title="Custom color"
-                        style={{ width: '32px', height: '26px', border: '1px solid #CBD5E1', borderRadius: '4px', padding: 0, cursor: 'pointer' }}
-                      />
-                    </div>
-                  </div>
-                </div>
-              )}
-
-              {(d.activeTab || 'builder') === 'builder' && (
-              <div style={{ padding: '16px 18px', display: 'flex', flexDirection: 'column', gap: '12px', maxHeight: '72vh', overflowY: 'auto' }}>
-                <div>
-                  <label style={{ display: 'block', fontSize: '0.75rem', fontWeight: 600, color: '#475569', marginBottom: '4px' }}>Chart Title</label>
-                  <input
-                    type="text"
-                    className="demo-search"
-                    style={{ width: '100%' }}
-                    value={d.title}
-                    onChange={(e) => updateDraft({ title: e.target.value, titleTyped: true })}
-                  />
-                </div>
-
-                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px' }}>
-                  <div>
-                    <label style={{ display: 'block', fontSize: '0.75rem', fontWeight: 600, color: '#475569', marginBottom: '4px' }}>Source CDS View (Added Models)</label>
-                    <select
-                      className="demo-search"
-                      style={{ width: '100%' }}
-                      value={d.source_model_id}
-                      onChange={(e) => {
-                        const nextSrc = e.target.value;
-                        const nextCm = getAnalysisForModel(nextSrc)?.classified_model;
-                        const nextMeas = (nextCm?.measures || []).filter((m) => !m.is_hidden && m.calculation?.mode !== 'NONE');
-                        const nextDims = visibleDimensions(nextCm);
-                        updateDraft({
-                          source_model_id: nextSrc,
-                          measure: nextMeas.some((m) => m.technical_name === d.measure) ? d.measure : (nextMeas[0]?.technical_name || ''),
-                          secondary_measure: nextMeas.some((m) => m.technical_name === d.secondary_measure) ? d.secondary_measure : '',
-                          dimension: nextDims.some((x) => x.technical_name === d.dimension) ? d.dimension : (nextDims[0]?.technical_name || ''),
-                          dimension2: nextDims.some((x) => x.technical_name === d.dimension2) ? d.dimension2 : '',
-                        });
-                      }}
-                    >
-                      {addedModelIds.map((mid) => (
-                        <option key={mid} value={mid}>{resolveModelDisplayName(getAnalysisForModel(mid))}</option>
-                      ))}
-                    </select>
-                  </div>
-
-                  <div>
-                    <label style={{ display: 'block', fontSize: '0.75rem', fontWeight: 600, color: '#475569', marginBottom: '4px' }}>Chart Type</label>
-                    <select
-                      className="demo-search"
-                      style={{ width: '100%' }}
-                      value={d.chart_type}
-                      onChange={(e) => updateFields({ chart_type: e.target.value })}
-                    >
-                      {CHART_TYPES.map((c) => (
-                        <option key={c.id} value={c.id}>{c.label}</option>
-                      ))}
-                    </select>
-                    {typeHint && <div className="sac-rec-hint">{typeHint}</div>}
-                  </div>
-                </div>
-
-                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px' }}>
-                  <div>
-                    <label style={{ display: 'block', fontSize: '0.75rem', fontWeight: 600, color: '#475569', marginBottom: '4px' }}>Primary Measure</label>
-                    <select
-                      className="demo-search"
-                      style={{ width: '100%' }}
-                      value={d.measure}
-                      onChange={(e) => updateFields({ measure: e.target.value })}
-                    >
-                      {srcMeasures.map((m) => (
-                        <option key={m.technical_name} value={m.technical_name}>{m.label || m.technical_name}</option>
-                      ))}
-                    </select>
-                  </div>
-
-                  <div>
-                    <label style={{ display: 'block', fontSize: '0.75rem', fontWeight: 600, color: '#475569', marginBottom: '4px' }}>Secondary Measure</label>
-                    <select
-                      className="demo-search"
-                      style={{ width: '100%' }}
-                      value={d.secondary_measure}
-                      onChange={(e) => updateFields({ secondary_measure: e.target.value })}
-                    >
-                      <option value="">None</option>
-                      {srcMeasures.map((m) => (
-                        <option key={m.technical_name} value={m.technical_name}>{m.label || m.technical_name}</option>
-                      ))}
-                    </select>
-                  </div>
-                </div>
-
-                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px' }}>
-                  <div>
-                    <label style={{ display: 'block', fontSize: '0.75rem', fontWeight: 600, color: '#475569', marginBottom: '4px' }}>Dimension</label>
-                    <select
-                      className="demo-search"
-                      style={{ width: '100%' }}
-                      value={d.dimension}
-                      onChange={(e) => updateFields({ dimension: e.target.value })}
-                    >
-                      {srcDims.map((x) => (
-                        <option key={x.technical_name} value={x.technical_name}>{x.label || x.technical_name}</option>
-                      ))}
-                    </select>
-                  </div>
-
-                  <div>
-                    <label style={{ display: 'block', fontSize: '0.75rem', fontWeight: 600, color: '#475569', marginBottom: '4px' }}>Second Dimension (heat map, stacked)</label>
-                    <select
-                      className="demo-search"
-                      style={{ width: '100%' }}
-                      value={d.dimension2 || ''}
-                      onChange={(e) => updateFields({ dimension2: e.target.value })}
-                    >
-                      <option value="">None</option>
-                      {srcDims.map((x) => (
-                        <option key={x.technical_name} value={x.technical_name}>{x.label || x.technical_name}</option>
-                      ))}
-                    </select>
-                  </div>
-
-                  <div>
-                    <label style={{ display: 'block', fontSize: '0.75rem', fontWeight: 600, color: '#475569', marginBottom: '4px' }}>Aggregation</label>
-                    <select
-                      className="demo-search"
-                      style={{ width: '100%' }}
-                      value={d.aggregation}
-                      onChange={(e) => updateDraft({ aggregation: e.target.value, aggregation_chosen: true })}
-                    >
-                      {(additive ? ['SUM', 'AVG', 'COUNT', 'MIN', 'MAX'] : [...new Set([d.aggregation, 'COUNT'])]).map((a) => (
-                        <option key={a} value={a}>{a}</option>
-                      ))}
-                    </select>
-                  </div>
-                </div>
-
-                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px' }}>
-                  <div>
-                    <label style={{ display: 'block', fontSize: '0.75rem', fontWeight: 600, color: '#475569', marginBottom: '4px' }}>Ranking</label>
-                    <select
-                      className="demo-search"
-                      style={{ width: '100%' }}
-                      value={d.rankMode || 'all'}
-                      onChange={(e) => updateDraft({ rankMode: e.target.value })}
-                    >
-                      <option value="all">{d.chart_type === 'table' ? 'Top 10' : 'All Categories'}</option>
-                      <option value="top5">Top 5</option>
-                      <option value="bottom5">Bottom 5</option>
-                    </select>
-                  </div>
-
-                  <div>
-                    <label style={{ display: 'block', fontSize: '0.75rem', fontWeight: 600, color: '#475569', marginBottom: '4px' }}>Position</label>
-                    <select
-                      className="demo-search"
-                      style={{ width: '100%' }}
-                      value={d.position || 1}
-                      onChange={(e) => updateDraft({ position: Number(e.target.value) })}
-                    >
-                      {visibleCharts.map((_, idx) => (
-                        <option key={idx + 1} value={idx + 1}>Position {idx + 1}</option>
-                      ))}
-                    </select>
-                  </div>
-                </div>
-
-                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px' }}>
-                  <div>
-                    <label style={{ display: 'block', fontSize: '0.75rem', fontWeight: 600, color: '#475569', marginBottom: '4px' }}>Width</label>
-                    <select
-                      className="demo-search"
-                      style={{ width: '100%' }}
-                      value={d.colSpan}
-                      onChange={(e) => updateDraft({ colSpan: e.target.value })}
-                    >
-                      <option value="auto">Standard</option>
-                      <option value={4}>1/3 Width</option>
-                      <option value={6}>1/2 Width</option>
-                      <option value={8}>2/3 Width</option>
-                      <option value={12}>Full Width</option>
-                    </select>
-                  </div>
-
-                  <div>
-                    <label style={{ display: 'block', fontSize: '0.75rem', fontWeight: 600, color: '#475569', marginBottom: '4px' }}>Height</label>
-                    <select
-                      className="demo-search"
-                      style={{ width: '100%' }}
-                      value={d.height}
-                      onChange={(e) => updateDraft({ height: e.target.value })}
-                    >
-                      <option value="auto">Fit to window</option>
-                      <option value={220}>Compact (220px)</option>
-                      <option value={260}>Medium (260px)</option>
-                      <option value={320}>Tall (320px)</option>
-                      <option value={380}>Extra Tall (380px)</option>
-                    </select>
-                  </div>
-                </div>
-
-                <div>
-                  <label style={{ display: 'block', fontSize: '0.75rem', fontWeight: 600, color: '#475569', marginBottom: '6px' }}>Series Color</label>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-                    {COLOR_SWATCHES.map((hex) => (
-                      <button
-                        key={hex}
-                        type="button"
-                        onClick={() => updateDraft({ color: hex })}
-                        aria-label={`Select color ${hex}`}
-                        style={{
-                          width: '24px',
-                          height: '24px',
-                          borderRadius: '50%',
-                          background: hex,
-                          border: (d.color || CY_COLOR) === hex ? '2px solid #0F172A' : '2px solid transparent',
-                          cursor: 'pointer',
-                        }}
-                      />
-                    ))}
-                    <input
-                      type="color"
-                      value={d.color || CY_COLOR}
-                      onChange={(e) => updateDraft({ color: e.target.value })}
-                      title="Custom color"
-                      style={{ width: '32px', height: '26px', border: '1px solid #CBD5E1', borderRadius: '4px', padding: 0, cursor: 'pointer' }}
-                    />
-                  </div>
-                </div>
-              </div>
-              )}
-
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', padding: '12px 18px', borderTop: '1px solid #E2ECF5', background: '#F8FAFC' }}>
-                <button
-                  type="button"
-                  className="sac-topn-btn"
-                  style={{ color: '#D14352', borderColor: '#FECACA', display: 'inline-flex', alignItems: 'center', gap: '4px' }}
-                  onClick={() => {
-                    if (!isEditMode) return;
-                    handleRemoveChart(editingChart.widget_id);
-                    setEditingChart(null);
-                  }}
-                >
-                  <Trash2 size={12} /> Remove Chart
-                </button>
-                <div style={{ display: 'flex', gap: '8px' }}>
-                  <button
-                    type="button"
-                    className="sac-topn-btn"
-                    onClick={() => {
-                      // Also undoes a look that was saved earlier.
-                      setLocalChartOverrides((prev) => ({ ...prev, [editingChart.widget_id]: { color: null, styleOverrides: {}, rankMode: 'all' } }));
-                      handleResizeChart(editingChart.widget_id, { colSpan: 'auto', height: 'auto' });
-                      setEditingChart(null);
-                    }}
-                  >
-                    Reset
-                  </button>
-                  <button type="button" className="sac-topn-btn" onClick={() => setEditingChart(null)}>
-                    Cancel
-                  </button>
-                  <button
-                    type="button"
-                    className="btn-generate"
-                    style={{ padding: '6px 14px', fontSize: '0.82rem' }}
-                    onClick={() => {
-                      if (!isEditMode) return;
-                      setLocalChartOverrides((prev) => ({
-                        ...prev,
-                        [editingChart.widget_id]: {
-                          title: d.title,
-                          businessTitle: d.title,
-                          source_model_id: d.source_model_id,
-                          chart_type: d.chart_type,
-                          measure: d.measure,
-                          secondary_measure: d.secondary_measure || null,
-                          dimensions: [...new Set([d.dimension, d.dimension2])].filter(Boolean),
-                          aggregation: d.aggregation,
-                          aggregation_chosen: d.aggregation_chosen,
-                          rankMode: d.rankMode || 'all',
-                          color: d.color,
-                          legend_position: d.legendPosition || 'top',
-                          legend_visible: d.legendPosition !== 'none',
-                          styleOverrides: {
-                            backgroundColor: d.backgroundColor,
-                            titleColor: d.titleColor,
-                            titleFontSize: d.titleFontSize,
-                            borderRadius: d.borderRadius,
-                            dataLabelsVisible: d.dataLabelsVisible,
-                            legendPosition: d.legendPosition,
-                          },
-                          sac_display_name: chartTypeLabel(d.chart_type),
-                        },
-                      }));
-                      handleResizeChart(editingChart.widget_id, {
-                        colSpan: d.colSpan,
-                        height: d.height,
-                      });
-                      if (d.position && activeDash) {
-                        const dId = activeDash.dashboard_id;
-                        const ids = visibleCharts.map((cw) => cw.widget_id);
-                        const fromIdx = ids.indexOf(editingChart.widget_id);
-                        const toIdx = Math.max(0, Math.min(ids.length - 1, Number(d.position) - 1));
-                        if (fromIdx >= 0 && fromIdx !== toIdx) {
-                          const next = [...ids];
-                          const [moved] = next.splice(fromIdx, 1);
-                          next.splice(toIdx, 0, moved);
-                          setChartOrderByDash((prev) => ({ ...prev, [dId]: next }));
-                        }
-                      }
-                      setEditingChart(null);
-                    }}
-                  >
-                    Apply Changes
-                  </button>
-                </div>
-              </div>
-            </div>
-          </div>
-        );
-      })()}
-
-      {isEditMode && editingDashFilter && (
-        <div
-          onClick={() => setEditingDashFilter(null)}
-          style={{
-            position: 'fixed',
-            inset: 0,
-            background: 'rgba(15, 23, 42, 0.5)',
-            backdropFilter: 'blur(2px)',
-            zIndex: 1200,
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'center',
-            padding: '16px',
-          }}
-        >
-          <div
-            onClick={(e) => e.stopPropagation()}
-            style={{
-              width: '92vw',
-              maxWidth: '450px',
-              background: '#FFFFFF',
-              borderRadius: '10px',
-              boxShadow: '0 20px 44px rgba(15, 23, 42, 0.25)',
-              border: '1px solid #DCE7F3',
-              overflow: 'hidden',
-            }}
-          >
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '12px 16px', borderBottom: '1px solid #E2ECF5', background: '#F8FBFF' }}>
-              <h3 style={{ margin: 0, fontSize: '0.96rem', color: '#163A5F' }}>Edit Dashboard Filter</h3>
-              <button type="button" onClick={() => setEditingDashFilter(null)} style={{ background: 'none', border: 'none', cursor: 'pointer', color: '#64748B' }}>
-                <X size={16} />
-              </button>
-            </div>
-            <div style={{ padding: '14px 16px', display: 'flex', flexDirection: 'column', gap: '10px' }}>
-              <div>
-                <label style={{ display: 'block', fontSize: '0.74rem', fontWeight: 600, color: '#475569', marginBottom: '4px' }}>Filter Title</label>
-                <input
-                  type="text"
-                  className="demo-search"
-                  style={{ width: '100%' }}
-                  value={editingDashFilter.displayLabel || ''}
-                  onChange={(e) => setEditingDashFilter((p) => ({ ...p, displayLabel: e.target.value }))}
-                />
-              </div>
-              <div>
-                <label style={{ display: 'block', fontSize: '0.74rem', fontWeight: 600, color: '#475569', marginBottom: '4px' }}>Description</label>
-                <input
-                  type="text"
-                  className="demo-search"
-                  style={{ width: '100%' }}
-                  value={editingDashFilter.description || ''}
-                  onChange={(e) => setEditingDashFilter((p) => ({ ...p, description: e.target.value }))}
-                />
-              </div>
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px' }}>
-                <div>
-                  <label style={{ display: 'block', fontSize: '0.74rem', fontWeight: 600, color: '#475569', marginBottom: '4px' }}>Control Type</label>
-                  <select
-                    className="demo-search"
-                    style={{ width: '100%' }}
-                    value={editingDashFilter.controlType}
-                    onChange={(e) => setEditingDashFilter((p) => ({ ...p, controlType: e.target.value, filterType: e.target.value }))}
-                  >
-                    <option value="year_selector">Year Selector</option>
-                    <option value="month_selector">Month Selector</option>
-                    <option value="date_range">Date Range Picker</option>
-                    <option value="multi_select_dropdown">Multi-Select Dropdown</option>
-                    <option value="searchable_multi_select">Searchable Multi-Select</option>
-                    <option value="searchable_lazy_select">Searchable Lazy Selector</option>
-                    <option value="geo_selector">Geographic Selector</option>
-                    <option value="boolean_toggle">Boolean Toggle</option>
-                  </select>
-                </div>
-                <div>
-                  <label style={{ display: 'block', fontSize: '0.74rem', fontWeight: 600, color: '#475569', marginBottom: '4px' }}>Selection Mode</label>
-                  <select
-                    className="demo-search"
-                    style={{ width: '100%' }}
-                    value={editingDashFilter.selectionMode}
-                    onChange={(e) => setEditingDashFilter((p) => ({ ...p, selectionMode: e.target.value }))}
-                  >
-                    <option value="single">Single</option>
-                    <option value="multi">Multi-Select</option>
-                    <option value="range">Range</option>
-                  </select>
-                </div>
-              </div>
-              <label style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '0.78rem', fontWeight: 600, color: '#172B45', cursor: 'pointer' }}>
-                <input
-                  type="checkbox"
-                  checked={editingDashFilter.enabled !== false}
-                  onChange={(e) => setEditingDashFilter((p) => ({ ...p, enabled: e.target.checked }))}
-                />
-                <span>Filter Enabled on Dashboard</span>
-              </label>
-            </div>
-            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '8px', padding: '10px 16px', borderTop: '1px solid #E2ECF5', background: '#F8FAFC' }}>
-              <button type="button" className="sac-topn-btn" onClick={() => setEditingDashFilter(null)}>Cancel</button>
-              <button
-                type="button"
-                className="btn-generate"
-                style={{ padding: '6px 14px', fontSize: '0.8rem' }}
-                onClick={() => {
-                  if (!isEditMode || !activeDash) return;
-                  const dId = activeDash.dashboard_id;
-                  setLocalFilterOverridesByDash((prev) => ({
-                    ...prev,
-                    [dId]: {
-                      ...(prev[dId] || {}),
-                      [editingDashFilter.filter_id]: {
-                        displayLabel: editingDashFilter.displayLabel,
-                        description: editingDashFilter.description,
-                        controlType: editingDashFilter.controlType,
-                        filterType: editingDashFilter.controlType,
-                        selectionMode: editingDashFilter.selectionMode,
-                        enabled: editingDashFilter.enabled !== false,
-                      },
-                    },
-                  }));
-                  setEditingDashFilter(null);
-                }}
-              >
-                Apply Filter Changes
-              </button>
-            </div>
-          </div>
-        </div>
+        <StoryBlueprintViewer blueprint={storyBlueprint()} onDownload={handleExportBlueprint} onClose={() => setShowBlueprint(false)} />
       )}
 
       {showUnsavedModal && (

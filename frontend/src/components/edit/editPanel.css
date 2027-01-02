@@ -1,0 +1,149 @@
+/* Edit Mode: toolbar above the dashboard and the builder panel at its right. */
+.edit-toolbar { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; padding: 8px 14px; background: #FFFFFF; border-bottom: 1px solid #DCE4EE; }
+.edit-toolbar input { flex: 1 1 200px; max-width: 420px; min-width: 120px; padding: 6px 10px; border: 1px solid #CBD5E1; border-radius: 6px; font: 600 13px/1.3 inherit; font-family: inherit; color: #0F2747; }
+.edit-toolbar .edit-btn { display: inline-flex; align-items: center; gap: 5px; }
+.edit-count { margin-left: auto; font-size: 12px; color: #52657A; }
+.edit-count.is-off { color: #9A5B00; font-weight: 600; }
+
+.edit-panel { display: flex; flex-direction: column; flex: 0 0 372px; width: 372px; min-height: 0; background: #FFFFFF; border-left: 1px solid #D3DEEA; box-shadow: -8px 0 22px rgba(15, 39, 71, 0.07); color: #1F2D3D; font-size: 13px; }
+.edit-panel.is-modal { width: 440px; max-width: 94vw; max-height: 88vh; flex: none; border: 1px solid #D3DEEA; border-radius: 12px; overflow: hidden; box-shadow: 0 24px 60px rgba(15, 39, 71, 0.28); }
+.edit-backdrop { position: fixed; inset: 0; z-index: 1200; display: flex; align-items: center; justify-content: center; padding: 16px; background: rgba(15, 23, 42, 0.45); }
+
+.edit-head { display: flex; align-items: center; gap: 10px; padding: 12px 14px; border-bottom: 1px solid #E4EBF3; }
+.edit-head > div { flex: 1; min-width: 0; }
+.edit-head h3 { margin: 1px 0 0; font-size: 14px; font-weight: 700; color: #0F2747; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.edit-head-icon { display: grid; place-items: center; flex: none; width: 32px; height: 32px; border-radius: 8px; background: #E8F1FB; color: #1264B8; }
+.edit-kind { font-size: 11px; color: #52657A; }
+
+.edit-tabs { display: flex; padding: 0 14px; border-bottom: 1px solid #E4EBF3; }
+.edit-tabs button { flex: 1; padding: 10px 0 9px; border: 0; border-bottom: 2px solid transparent; background: none; font: inherit; font-weight: 600; color: #52657A; cursor: pointer; }
+.edit-tabs button[aria-selected="true"] { border-bottom-color: #1264B8; color: #1264B8; }
+
+.edit-body { flex: 1; min-height: 0; overflow-y: auto; padding: 0 14px 14px; scrollbar-width: thin; }
+.edit-section { display: flex; flex-direction: column; gap: 11px; padding: 14px 0; border-bottom: 1px solid #EDF1F6; }
+.edit-section:last-child { border-bottom: 0; }
+.edit-section h4 { margin: 0; font-size: 13px; font-weight: 700; color: #0F2747; }
+.edit-row { display: flex; gap: 10px; }
+.edit-row > * { flex: 1; min-width: 0; }
+
+.edit-field { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.edit-field label, .edit-label, .edit-formula > label { font-size: 12px; font-weight: 500; color: #52657A; }
+.edit-field input[type="text"], .edit-select select, .edit-formula textarea { width: 100%; box-sizing: border-box; padding: 7px 10px; border: 1px solid #C6D2DF; border-radius: 6px; background: #FFFFFF; font: inherit; color: #1F2D3D; }
+.edit-select { position: relative; display: block; }
+.edit-select select { appearance: none; padding-right: 26px; text-overflow: ellipsis; cursor: pointer; }
+.edit-select svg { position: absolute; right: 9px; top: 50%; transform: translateY(-50%); color: #52657A; pointer-events: none; }
+.edit-panel :is(input, select, textarea):focus-visible, .edit-panel button:focus-visible, .edit-toolbar :focus-visible { outline: 2px solid #1264B8; outline-offset: 1px; }
+.edit-hint { margin: 2px 0 0; font-size: 12px; line-height: 1.4; color: #52657A; }
+.edit-hint.is-warning { color: #8A5200; }
+
+.edit-types { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; }
+.edit-types button { display: flex; flex-direction: column; align-items: center; justify-content: flex-start; gap: 4px; min-height: 58px; padding: 8px 2px 5px; border: 1px solid #DCE4EE; border-radius: 7px; background: #FFFFFF; color: #42566B; cursor: pointer; }
+.edit-types button span { font-size: 10.5px; line-height: 1.2; text-align: center; }
+.edit-types button:hover { border-color: #9DBDE0; background: #F6FAFE; }
+.edit-types button[aria-pressed="true"] { border-color: #1264B8; background: #E8F1FB; color: #0D4F94; box-shadow: inset 0 0 0 1px #1264B8; }
+
+.edit-segmented { display: flex; padding: 2px; border-radius: 7px; background: #EAF0F6; }
+.edit-segmented button { flex: 1; padding: 5px 4px; border: 0; border-radius: 5px; background: none; font: inherit; font-size: 12px; font-weight: 600; color: #42566B; cursor: pointer; }
+.edit-segmented button[aria-pressed="true"] { background: #FFFFFF; color: #0D4F94; box-shadow: 0 1px 3px rgba(15, 39, 71, 0.18); }
+
+.edit-toggle { display: flex; align-items: center; justify-content: space-between; gap: 10px; cursor: pointer; }
+.edit-toggle input { appearance: none; position: relative; flex: none; width: 34px; height: 19px; margin: 0; border-radius: 10px; background: #B6C4D3; cursor: pointer; transition: background 0.15s; }
+.edit-toggle input::after { content: ''; position: absolute; top: 2px; left: 2px; width: 15px; height: 15px; border-radius: 50%; background: #FFFFFF; transition: transform 0.15s; }
+.edit-toggle input:checked { background: #1264B8; }
+.edit-toggle input:checked::after { transform: translateX(15px); }
+
+.edit-colors { display: flex; align-items: center; flex-wrap: wrap; gap: 7px; }
+.edit-colors > button:not(.edit-link) { width: 22px; height: 22px; padding: 0; border: 1px solid rgba(15, 39, 71, 0.18); border-radius: 50%; cursor: pointer; }
+.edit-colors > button[aria-pressed="true"] { box-shadow: 0 0 0 2px #FFFFFF, 0 0 0 4px #0F2747; }
+.edit-colors input[type="color"] { width: 30px; height: 24px; padding: 1px; border: 1px solid #C6D2DF; border-radius: 5px; background: #FFFFFF; cursor: pointer; }
+.edit-link { border: 0; background: none; padding: 2px 4px; font: inherit; font-size: 12px; color: #1264B8; cursor: pointer; }
+
+.edit-formula { display: flex; flex-direction: column; gap: 7px; }
+.edit-formula textarea { resize: vertical; min-height: 62px; font-family: ui-monospace, Consolas, monospace; font-size: 12.5px; line-height: 1.5; }
+.edit-formula textarea[aria-invalid="true"] { border-color: #C93545; }
+.edit-operators, .edit-chips { display: flex; flex-wrap: wrap; gap: 5px; }
+.edit-operators button, .edit-chips button { padding: 4px 9px; border: 1px solid #D3DEEA; border-radius: 6px; background: #F6F9FC; font: inherit; font-size: 12px; color: #1F2D3D; cursor: pointer; }
+.edit-operators button { min-width: 30px; font-family: ui-monospace, Consolas, monospace; }
+.edit-operators .is-clear { margin-left: auto; font-family: inherit; color: #52657A; }
+.edit-chips { max-height: 104px; overflow-y: auto; }
+.edit-chips button { border-radius: 14px; background: #E8F1FB; border-color: #CFE0F3; color: #0D4F94; }
+.edit-operators button:hover, .edit-chips button:hover { border-color: #1264B8; }
+.edit-check { display: flex; align-items: flex-start; gap: 7px; margin: 0; padding: 8px 10px; border-radius: 6px; font-size: 12.5px; line-height: 1.4; }
+.edit-check svg { flex: none; margin-top: 2px; }
+.edit-check.is-ok { background: #EAF6F1; color: #0E5E40; }
+.edit-check.is-bad { background: #FCEEEF; color: #A32835; }
+
+.edit-filter { padding: 9px 10px; border: 1px solid #DCE4EE; border-radius: 7px; }
+.edit-filter-head { display: flex; align-items: flex-end; gap: 6px; }
+.edit-filter-head .edit-field { flex: 1; }
+.edit-values { display: flex; flex-direction: column; gap: 1px; max-height: 128px; margin-top: 8px; overflow-y: auto; }
+.edit-values label { display: flex; align-items: center; gap: 7px; padding: 3px 2px; cursor: pointer; }
+.edit-values span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.edit-add { display: inline-flex; align-items: center; align-self: flex-start; gap: 5px; padding: 5px 10px; border: 1px dashed #9DBDE0; border-radius: 6px; background: none; font: inherit; font-size: 12px; font-weight: 600; color: #1264B8; cursor: pointer; }
+
+.edit-foot { padding: 10px 14px; border-top: 1px solid #E4EBF3; background: #F8FAFC; }
+.edit-problem { margin: 0 0 8px; font-size: 12px; color: #A32835; }
+.edit-actions { display: flex; align-items: center; gap: 6px; }
+.edit-space { flex: 1; }
+.edit-icon { display: inline-grid; place-items: center; flex: none; width: 31px; height: 31px; padding: 0; border: 1px solid transparent; border-radius: 6px; background: none; color: #42566B; cursor: pointer; }
+.edit-icon:hover { background: #EAF0F6; }
+.edit-icon.is-danger { color: #B42335; }
+.edit-icon:disabled, .edit-btn:disabled { opacity: 0.45; cursor: not-allowed; }
+.edit-btn { padding: 7px 13px; border: 1px solid #C6D2DF; border-radius: 6px; background: #FFFFFF; font: inherit; font-size: 12.5px; font-weight: 600; color: #163A5F; cursor: pointer; }
+.edit-btn:hover:not(:disabled) { background: #F1F6FB; }
+.edit-btn.is-primary { border-color: #1264B8; background: #1264B8; color: #FFFFFF; }
+.edit-btn.is-primary:hover:not(:disabled) { background: #0D4F94; }
+
+/* The card that is being edited, and a dashboard that has less room beside the panel. */
+.is-editing > .sac-card, .is-editing > .sac-kpi-card, .is-editing > .sac-table-card, .is-editing > :first-child { outline: 2px solid #1264B8; outline-offset: 1px; }
+.sac-shell .sac-canvas.has-panel .sac-kpi-grid { grid-template-columns: repeat(var(--kpi-cols-narrow, 3), minmax(0, 1fr)); }
+@media (max-width: 900px) {
+  .sac-workspace-row .edit-panel { position: fixed; inset: 0 0 0 auto; z-index: 1200; max-width: 100vw; }
+}
+
+/* Name of the source model on cards of a dashboard with several models. */
+.sac-source { display: block; overflow: hidden; font-size: calc(0.66rem * var(--text-scale, 1)); line-height: 1.3; color: #64748B; text-overflow: ellipsis; white-space: nowrap; }
+
+/* What goes on the combined dashboard (recommendations page). */
+.combine-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 18px; margin-top: 12px; }
+.combine-grid h4 { display: flex; justify-content: space-between; margin: 0 0 6px; font-size: 0.84rem; color: #0F2747; }
+.combine-grid h4 span { font-weight: 500; color: #52657A; }
+.combine-item { display: flex; align-items: center; gap: 8px; padding: 6px 4px; border-bottom: 1px solid #EDF1F6; font-size: 0.8rem; color: #1F2D3D; cursor: pointer; }
+.combine-item.is-off { color: #64748B; }
+.combine-item > span:first-of-type { flex: 1; min-width: 0; }
+.combine-model { flex: none; max-width: 46%; overflow: hidden; padding: 2px 8px; border-radius: 10px; background: #E8F1FB; font-size: 0.7rem; color: #0D4F94; text-overflow: ellipsis; white-space: nowrap; }
+.combine-model.is-1 { background: #E6F4F1; color: #0B5A50; }
+.combine-model.is-2 { background: #FBF0E3; color: #7F4A0B; }
+.combine-model.is-3 { background: #F0ECF9; color: #533A93; }
+.combine-head { display: flex; align-items: flex-end; flex-wrap: wrap; gap: 14px; }
+.combine-head .edit-field { flex: 1 1 280px; max-width: 460px; font-size: 0.84rem; }
+.combine-head .edit-segmented { min-width: 320px; }
+
+/* Blueprint viewer */
+.edit-panel.story-plan { width: min(1120px, 96vw); height: 86vh; }
+.story-plan .edit-head .edit-btn { display: inline-flex; align-items: center; gap: 6px; }
+.story-columns { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 0 28px; }
+.story-columns .edit-section { border: 0; }
+.story-checks { display: flex; flex-direction: column; gap: 9px; margin: 0; padding: 0; list-style: none; }
+.story-checks li { display: flex; gap: 8px; }
+.story-checks svg { flex: none; margin-top: 2px; color: #16865B; }
+.story-checks .is-open svg { color: #B26A00; }
+.story-checks small { display: block; font-size: 12px; color: #8A5200; }
+.story-source { display: flex; flex-direction: column; gap: 2px; padding: 9px 11px; border: 1px solid #DCE4EE; border-radius: 7px; font-size: 12.5px; }
+.story-source code { font-size: 11.5px; color: #52657A; overflow-wrap: anywhere; }
+.story-table { width: 100%; margin-top: 10px; border-collapse: collapse; font-size: 12.5px; }
+.story-table th { position: sticky; top: 0; padding: 8px 10px; background: #F1F5F9; text-align: left; font-weight: 600; color: #42566B; }
+.story-table td { padding: 7px 10px; border-bottom: 1px solid #EDF1F6; vertical-align: top; overflow-wrap: anywhere; }
+.story-table td:last-child { min-width: 128px; }
+.story-json { margin: 12px 0 0; font: 12px/1.5 ui-monospace, Consolas, monospace; white-space: pre-wrap; overflow-wrap: anywhere; }
+
+/* With the pencil a longer KPI title takes two lines, so the cards grow while editing. */
+.sac-canvas:not(.is-fit) .sac-kpi-card { height: 100%; max-height: none; }
+
+/* Small laptop screens: room for the model name on KPI cards, taken from the chart rows. */
+@media (min-width: 1081px) and (max-height: 780px) {
+  .sac-shell .sac-kpi-cell.has-source .sac-kpi-card { height: 98px; min-height: 98px; max-height: none; }
+  .sac-shell .sac-canvas.is-fit:has(.has-source) :is(.sac-primary-chart-row, .sac-supporting-chart-row, .sac-chart-grid) { grid-auto-rows: minmax(176px, 1fr); }
+  .sac-shell .sac-canvas.is-fit:has(.has-source) .sac-card-header { margin-bottom: 0; }
+  .sac-shell .sac-canvas.is-fit:has(.has-source) .sac-card-body { min-height: 100px; }
+}

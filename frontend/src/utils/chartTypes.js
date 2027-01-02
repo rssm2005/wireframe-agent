@@ -74,9 +74,10 @@ export function chartTypeHint(chart, { measures = [], dimensions = [] } = {}) {
 
 /** Title for the chosen fields, used after a field was changed so the old title does not stay behind. */
 export function titleForFields(chart, classifiedModel) {
+  // "by Sales Organization Name" reads better as "by Sales Organization".
   const single = (dimension) => resolveBusinessChartTitle(
     { title: resolveBusinessChartTitle({ chart_type: 'bar_column', measure: chart.measure, dimensions: [dimension].filter(Boolean) }, classifiedModel) },
-  );
+  ).replace(/( by .+) Name$/, '$1');
   const [first, second] = chart.dimensions || [];
   if (!second) return single(first);
   const measure = single(null);

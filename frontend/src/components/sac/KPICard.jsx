@@ -65,6 +65,8 @@ const KPICard = ({
   unavailableHint = '',
   isEditMode = false,
   onEdit = null,
+  source = '', // name of the model, on dashboards with several models
+  look = {}, // chosen in Edit Mode: valueColor, backgroundColor, borderColor (the line at the top)
 }) => {
   const displayUnit = sanitizeDisplayUnit(unit);
   const resolved = normalizeStatus(status, tone, delta);
@@ -90,6 +92,7 @@ const KPICard = ({
     <article
       className={`sac-kpi-card ${isUnavailable ? 'tone-unavailable' : ''}`}
       title={titleTooltip}
+      style={{ ...(look?.backgroundColor ? { background: look.backgroundColor } : {}), ...(look?.borderColor ? { borderTopColor: look.borderColor } : {}) }}
       data-performance-status={isUnavailable ? 'unavailable' : resolved.performanceStatus}
     >
       <div className="sac-kpi-top-row" style={{ alignItems: 'flex-start' }}>
@@ -115,7 +118,7 @@ const KPICard = ({
 
       <div className="sac-kpi-body">
       <div className="sac-kpi-figures">
-        <span className={`sac-kpi-value ${isUnavailable ? 'muted' : ''}`}>
+        <span className={`sac-kpi-value ${isUnavailable ? 'muted' : ''}`} style={look?.valueColor && !isUnavailable ? { color: look.valueColor } : undefined}>
           {isUnavailable ? 'Not available' : value}
           {!isUnavailable && displayUnit && <span className="sac-kpi-unit">{displayUnit}</span>}
         </span>
@@ -138,6 +141,7 @@ const KPICard = ({
       </div>
       )}
       </div>
+      {source && <span className="sac-source">{source}</span>}
     </article>
   );
 };
